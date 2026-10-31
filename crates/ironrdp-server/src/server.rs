@@ -980,9 +980,24 @@ pub struct RdpServerOptions {
     /// The message limit of a dynamic channel whose processor sets none.
     /// Set with `with_max_dynamic_channel_message_size` on [`RdpServer::builder`].
     pub max_dynamic_channel_message_size: Option<usize>,
+    /// Where each connection's sideband UDP flow comes from instead of a
+    /// socket bound to `udp_bind_addr`, which it takes precedence over. Set via
+    /// [`RdpServerBuilder::with_udp_flow_source`](crate::RdpServerBuilder::with_udp_flow_source).
+    pub udp_flow_source: Option<Arc<dyn multitransport::UdpFlowSource>>,
 }
 
 impl RdpServerOptions {
+    /// Where a connection's sideband UDP flow comes from, if UDP is offered:
+    /// the flow source, else a socket bound to `udp_bind_addr` (adjusted to
+    /// `connection_local`, see `multitransport::sideband_bind_addr`).
+    fn udp_sideband(&self, connection_local: Option<SocketAddr>) -> Option<multitransport::UdpSideband> {
+        if let Some(source) = &self.udp_flow_source {
+            return Some(multitransport::UdpSideband::Source(Arc::clone(source)));
+        }
+        self.udp_bind_addr
+            .map(|bind| multitransport::UdpSideband::Bind(multitransport::sideband_bind_addr(bind, connection_local)))
+    }
+
     /// Default [MultifragmentUpdate] max reassembly buffer size (8 MB).
     ///
     /// Advertised to the client during capability exchange as the largest
@@ -2142,7 +2157,7 @@ impl PendingConnection {
         capabilities: Vec<CapabilitySet>,
         creds: Option<Vec<Credentials>>,
         honor_client_desktop_size: Option<DesktopSize>,
-        udp_bind_addr: Option<SocketAddr>,
+        offer_udp: bool,
         credentials_handler: ServerCredentialsHandler,
     ) -> Self {
         let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, None);
@@ -2153,7 +2168,7 @@ impl PendingConnection {
         // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
         // has nothing to authenticate the sideband transport's TLS with, and
         // matches the reference client's own Enhanced-Security-only gate.
-        if udp_bind_addr.is_some() && security.tls_acceptor().is_some() {
+        if offer_udp && security.tls_acceptor().is_some() {
             // SOFT_SYNC_TCP_TO_UDP is included alongside the transport type
             // itself: Without it, Soft-Sync is never negotiated (MS-RDPEDYC
             // 3.1.5.3 requires both peers to advertise it), and
@@ -2835,7 +2850,7 @@ where
         capabilities,
         ctx.creds.clone(),
         ctx.opts.honor_client_desktop_size,
-        ctx.opts.udp_bind_addr,
+        ctx.opts.udp_sideband(None).is_some(),
         ServerCredentialsHandler {
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
@@ -3974,7 +3989,7 @@ impl RdpServer {
             capabilities,
             self.creds.clone(),
             self.opts.honor_client_desktop_size,
-            self.opts.udp_bind_addr,
+            self.opts.udp_sideband(None).is_some(),
             ServerCredentialsHandler {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
@@ -6450,10 +6465,7 @@ impl RdpServer {
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         let display = self.attach_channels(&mut acceptor).await;
-        let udp_bind_addr = self
-            .opts
-            .udp_bind_addr
-            .map(|bind| multitransport::sideband_bind_addr(bind, local_addr));
+        let udp_sideband = self.opts.udp_sideband(local_addr);
         let tls_config = self
             .opts
             .security
@@ -6465,7 +6477,7 @@ impl RdpServer {
             .finalize(
                 framed,
                 &mut acceptor,
-                udp_bind_addr,
+                udp_sideband.clone(),
                 tls_config.clone(),
                 &mut pending_udp_accept,
             )
@@ -6499,7 +6511,7 @@ impl RdpServer {
                         .finalize(
                             framed,
                             &mut acceptor,
-                            udp_bind_addr,
+                            udp_sideband.clone(),
                             tls_config.clone(),
                             &mut conn.pending_udp_accept,
                         )
@@ -6550,7 +6562,7 @@ impl RdpServer {
         &mut self,
         framed: TokioFramed<S>,
         acceptor: &mut Acceptor,
-        udp_bind_addr: Option<SocketAddr>,
+        udp_sideband: Option<multitransport::UdpSideband>,
         tls_config: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
         pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<(TokioFramed<S>, AcceptorResult)>
@@ -6576,11 +6588,11 @@ impl RdpServer {
                 // Defensive only: reached only if the acceptor sent a
                 // request despite one of these being unset, which
                 // `PendingConnection::new`'s gate should prevent.
-                let (Some(udp_bind_addr), Some(tls_config)) = (udp_bind_addr, tls_config.clone()) else {
+                let (Some(udp_sideband), Some(tls_config)) = (udp_sideband.clone(), tls_config.clone()) else {
                     return;
                 };
                 *pending_udp_accept = Some(task::spawn(async move {
-                    multitransport::accept(udp_bind_addr, tls_config, &request).await
+                    multitransport::accept(udp_sideband, tls_config, &request).await
                 }));
             });
         match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
@@ -7390,6 +7402,7 @@ mod preempt_tests {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                udp_flow_source: None,
             },
             creds: None,
             credssp_backend: CredsspBackend::default(),

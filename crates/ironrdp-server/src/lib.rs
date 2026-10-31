@@ -56,6 +56,7 @@ pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 pub use ironrdp_rdpeusb::io::{CompletionData, DeviceText, InternalIoControlPacket};
 #[cfg(feature = "__test")]
 pub use ironrdp_server_session::MAX_FASTPATH_UPDATE_SIZE;
+pub use multitransport::{UdpFlow, UdpFlowSource};
 pub use rdpdr::{NoopRdpdrServerBackend, RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage};
 pub use rdpeai::{NoopRdpeaiServerBackend, RdpeaiServerBackend, RdpeaiServerFactory, RdpeaiServerMessage};
 pub use rdpei::{
