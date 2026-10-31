@@ -12,6 +12,7 @@ use super::display::{DesktopSize, DisplayContext, RdpServerDisplay};
 #[cfg(feature = "egfx")]
 use super::gfx::GfxServerFactory;
 use super::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use super::multitransport::UdpFlowSource;
 use super::server::{
     ConnectionBinder, ConnectionHandler, ConnectionPolicy, CredentialValidator, DynamicChannelFactory, RdpServer,
     RdpServerOptions, RdpServerSecurity, StaticChannelFactory,
@@ -71,6 +72,7 @@ pub struct BuilderDone {
     udp_bind_addr: Option<SocketAddr>,
     max_static_channel_message_size: Option<usize>,
     max_dynamic_channel_message_size: Option<usize>,
+    udp_flow_source: Option<Arc<dyn UdpFlowSource>>,
 }
 
 pub struct RdpServerBuilder<State> {
@@ -191,6 +193,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                udp_flow_source: None,
             },
         }
     }
@@ -232,6 +235,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                udp_flow_source: None,
             },
         }
     }
@@ -568,6 +572,16 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Offer UDP multitransport like [`Self::with_udp_transport`], but take
+    /// each connection's sideband flow from `source` rather than bind a
+    /// socket per connection: for servers that own the listening UDP socket
+    /// and hand each flow to the connection it belongs to. Takes precedence
+    /// over [`Self::with_udp_transport`].
+    pub fn with_udp_flow_source(mut self, source: Arc<dyn UdpFlowSource>) -> Self {
+        self.state.udp_flow_source = Some(source);
+        self
+    }
+
     pub fn build(self) -> RdpServer {
         // The size of the largest DRDYNVC PDUs a client following MS-RDPEDYC sends.
         // These are 2.2.3.1 DVC Data First PDU (DYNVC_DATA_FIRST) and 2.2.3.2 DVC Data PDU (DYNVC_DATA).
@@ -597,6 +611,7 @@ impl RdpServerBuilder<BuilderDone> {
                 udp_bind_addr: self.state.udp_bind_addr,
                 max_static_channel_message_size: self.state.max_static_channel_message_size,
                 max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
+                udp_flow_source: self.state.udp_flow_source,
             },
             self.state.handler,
             self.state.display,
