@@ -73,6 +73,8 @@ pub struct BuilderDone {
     max_static_channel_message_size: Option<usize>,
     max_dynamic_channel_message_size: Option<usize>,
     udp_flow_source: Option<Arc<dyn UdpFlowSource>>,
+    credssp_relay: Option<Arc<dyn crate::CredsspRelayFactory>>,
+    tls_besides_hybrid: bool,
 }
 
 pub struct RdpServerBuilder<State> {
@@ -194,6 +196,8 @@ impl RdpServerBuilder<WantsDisplay> {
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
                 udp_flow_source: None,
+                credssp_relay: None,
+                tls_besides_hybrid: false,
             },
         }
     }
@@ -236,6 +240,8 @@ impl RdpServerBuilder<WantsDisplay> {
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
                 udp_flow_source: None,
+                credssp_relay: None,
+                tls_besides_hybrid: false,
             },
         }
     }
@@ -582,6 +588,21 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Run the server side of CredSSP through relays from `factory` (under
+    /// [`RdpServerSecurity::Hybrid`](crate::RdpServerSecurity::Hybrid)), instead of in the acceptor
+    /// against the server credentials.
+    pub fn with_credssp_relay(mut self, factory: Arc<dyn crate::CredsspRelayFactory>) -> Self {
+        self.state.credssp_relay = Some(factory);
+        self
+    }
+
+    /// Under [`RdpServerSecurity::Hybrid`](crate::RdpServerSecurity::Hybrid), also accept clients
+    /// asking for TLS only. Clients offering NLA still get it.
+    pub fn with_tls_besides_hybrid(mut self) -> Self {
+        self.state.tls_besides_hybrid = true;
+        self
+    }
+
     pub fn build(self) -> RdpServer {
         // The size of the largest DRDYNVC PDUs a client following MS-RDPEDYC sends.
         // These are 2.2.3.1 DVC Data First PDU (DYNVC_DATA_FIRST) and 2.2.3.2 DVC Data PDU (DYNVC_DATA).
@@ -612,6 +633,8 @@ impl RdpServerBuilder<BuilderDone> {
                 max_static_channel_message_size: self.state.max_static_channel_message_size,
                 max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
                 udp_flow_source: self.state.udp_flow_source,
+                credssp_relay: self.state.credssp_relay,
+                tls_besides_hybrid: self.state.tls_besides_hybrid,
             },
             self.state.handler,
             self.state.display,
