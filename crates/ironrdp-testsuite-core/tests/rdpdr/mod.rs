@@ -29,6 +29,7 @@ use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr, RdpdrBackend};
 use rstest::rstest;
 
 mod printer;
+mod scard_server;
 
 /// Encodes via a plain `Vec<u8>` buffer for the server-side types in this file, which have
 /// their own inherent `encode`/`size` rather than implementing the crate-wide `Encode` trait
