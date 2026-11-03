@@ -72,7 +72,7 @@ pub use server::audio_redirection_wanted;
 #[cfg(feature = "__test")]
 pub use server::captured_credssp_identity;
 pub use server::{
-    AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBinder, ConnectionHandler,
+    AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBindInfo, ConnectionBinder, ConnectionHandler,
     ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision, CredentialValidationError,
     CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator,
     IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer, RdpServerHandle,
