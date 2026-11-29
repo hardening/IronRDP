@@ -47,7 +47,7 @@ pub use handler::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler}
 pub use helper::TlsIdentityCtx;
 pub use ironrdp_acceptor::{
     Acceptor, ConnectorError, ConnectorErrorExt, ConnectorResult, CredentialOrigin, CredsspAuthIdentity, CredsspBackend,
-    CredsspRelay, CredsspRelayReply, ReceivedCredentials,
+    CredsspRelay, CredsspRelayReply, ReceivedCredentials, RemoteAppCapabilities,
 };
 pub use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
