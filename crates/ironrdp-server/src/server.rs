@@ -1735,6 +1735,11 @@ impl WindowingOrders {
         )
     }
 
+    /// The orders of the batch.
+    pub fn orders(&self) -> &[WindowingOrder] {
+        &self.orders
+    }
+
     fn complete(&mut self, result: ServerResult<WindowingOrdersStatus>) {
         if let Some(completion) = self.completion.take() {
             let _ = completion.send(result);
