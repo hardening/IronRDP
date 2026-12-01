@@ -275,6 +275,10 @@ pub struct ConnectionInfo {
     /// The server itself doesn't start the rdpsnd channel when they ask for no audio redirection; the rest, such as
     /// whether to offer a microphone, is the embedder's to act on.
     pub client_info_flags: rdp::client_info::ClientInfoFlags,
+    /// The client's early capability flags (GCC Client Core Data, MS-RDPBCGR 2.2.1.3.2): among them whether it supports
+    /// the graphics pipeline (`SUPPORT_DYN_VC_GFX_PROTOCOL`), so that a display can hold its frames until the EGFX channel
+    /// is up instead of drawing them with bitmap updates first.
+    pub client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags,
     /// The peer address supplied by [`IncomingConnection::peer`] is passed to connection hooks.
     /// It is also exposed through [`ConnectionHandler::on_accept`] and [`ConnectionHandler::on_disconnected`].
     /// Under [`ConnectionPolicy::Preempt`], `on_accept` runs for newcomers while a session is live.
@@ -310,6 +314,7 @@ impl ConnectionInfo {
             redirected_session_id: None,
             password_cookie: None,
             client_info_flags: rdp::client_info::ClientInfoFlags::empty(),
+            client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::empty(),
             peer_addr: None,
         }
     }
@@ -1555,6 +1560,8 @@ pub struct RdpServer {
     connection_peer_addr: Option<SocketAddr>,
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
+    /// The dynamic channels moved onto the UDP transport; see [`Self::set_udp_channel_filter`].
+    udp_channel_filter: Option<UdpChannelFilter>,
     heartbeat: Option<HeartbeatConfig>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
@@ -2011,6 +2018,10 @@ pub trait ServerEventSender {
 /// Requests use the existing [`ServerEvent`] queue and require the server to be driven concurrently.
 /// They are processed between connections and during active sessions, not during connection negotiation.
 /// Requests fail if the server has been dropped.
+/// Accepts, by name, a dynamic channel to move onto the UDP transport; see
+/// [`RdpServer::set_udp_channel_filter`].
+pub type UdpChannelFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct RdpServerHandle {
     sender: mpsc::UnboundedSender<ServerEvent>,
@@ -2511,6 +2522,8 @@ struct ConnectionState {
     /// Whether this connection's EGFX data has started going over the
     /// sideband transport, so the switch is logged once.
     egfx_on_udp: bool,
+    /// The dynamic channels besides EGFX that move onto the sideband transport (all without one).
+    udp_channel_filter: Option<UdpChannelFilter>,
     /// Tunnel payloads that arrived while a Soft-Sync request was waiting for
     /// its response. The client writes on the tunnel right after sending the
     /// response over TCP, so its first tunnel data can overtake it; this holds
@@ -2556,6 +2569,9 @@ enum ConnectionOutput {
     TunnelData {
         sub_headers: Vec<ironrdp_rdpemt::TunnelSubHeader>,
         data: Vec<u8>,
+        /// The priority class of the message, its channel's (see
+        /// [`ironrdp_rdpeudp_tokio::TunnelMessage::priority`]).
+        priority: u8,
     },
     /// The client could not establish the sideband transport, and will not attempt to create one.
     ///
@@ -2821,17 +2837,19 @@ impl ConnectionState {
                 let payload = message.encode_unframed_pdu().map_err(ServerError::encode)?;
                 let tunneled = match decode::<dvc::pdu::DrdynvcServerPdu>(&payload) {
                     Ok(dvc::pdu::DrdynvcServerPdu::Data(data)) => {
-                        self.get_svc_processor::<dvc::DrdynvcServer>().is_some_and(|d| {
-                            d.tunnel_for_outgoing_channel(data.channel_id())
-                                == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                        self.get_svc_processor::<dvc::DrdynvcServer>().and_then(|d| {
+                            (d.tunnel_for_outgoing_channel(data.channel_id())
+                                == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP))
+                            .then(|| d.channel_priority(data.channel_id()))
                         })
                     }
-                    _ => false,
+                    _ => None,
                 };
-                if tunneled {
+                if let Some(priority) = tunneled {
                     outputs.push(ConnectionOutput::TunnelData {
                         sub_headers: Vec::new(),
                         data: payload,
+                        priority,
                     });
                     continue;
                 }
@@ -2945,6 +2963,7 @@ impl ConnectionState {
         // neither of which the sideband transport's own handshake succeeding
         // (`udp_available`) establishes on its own.
         let mut newly_on_udp = None;
+        let filter = self.udp_channel_filter.clone();
         if self.udp_migration_allowed
             && context.udp_available
             && let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>()
@@ -2958,17 +2977,32 @@ impl ConnectionState {
             // to migrate it. "Already requested" (a previous batch already
             // asked) and "channel not open" (raced with the client closing
             // it) are both expected steady-state outcomes here, not errors.
-            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
-                Ok(request) => {
-                    let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, context.user_channel_id)
-                        .map_err(ServerError::encode)?;
-                    outputs.push(ConnectionOutput::ResponseFrame(data));
-                    debug!(
-                        egfx_dvc_id,
-                        "Soft-Sync request issued, asking to move EGFX to reliable UDP"
-                    );
+            // With it, the other channels open by then that the application lets go: there is one
+            // request per connection (`request_reliable_udp`), a channel opened later stays on TCP.
+            let filter = filter.as_deref();
+            let mut moved: Vec<(u32, String)> = drdynvc
+                .opened_channels()
+                .filter(|(id, name)| *id == egfx_dvc_id || filter.is_none_or(|f| f(name)))
+                .map(|(id, name)| (id, name.to_owned()))
+                .collect();
+            if !moved.iter().any(|(id, _)| *id == egfx_dvc_id) {
+                moved.push((egfx_dvc_id, String::from("EGFX")));
+            }
+            if !drdynvc.soft_sync_requested() {
+                match drdynvc.request_reliable_udp(moved.iter().map(|(id, _)| *id).collect()) {
+                    Ok(request) => {
+                        let data =
+                            server_encode_svc_messages(vec![request], drdynvc_channel_id, context.user_channel_id)
+                                .map_err(ServerError::encode)?;
+                        outputs.push(ConnectionOutput::ResponseFrame(data));
+                        debug!(
+                            egfx_dvc_id,
+                            channels = ?moved,
+                            "Soft-Sync request issued, asking to move the dynamic channels to reliable UDP"
+                        );
+                    }
+                    Err(error) => warn!(%error, "No Soft-Sync request sent"),
                 }
-                Err(error) => trace!(%error, "No Soft-Sync request sent"),
             }
 
             // From the request on, not from the client's response: The request
@@ -3022,6 +3056,12 @@ impl ConnectionState {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ServerError::encode)?;
         let len = payloads.iter().map(Vec::len).sum();
+        // the graphics' class, for the measurement's Start and Stop too: they bracket the
+        // graphics, in the same queue
+        let egfx_priority = self
+            .get_svc_processor::<dvc::DrdynvcServer>()
+            .and_then(|d| crate::gfx::egfx_channel_id(d).map(|id| d.channel_priority(id)))
+            .unwrap_or(ironrdp_rdpeudp_tokio::TunnelMessage::DEFAULT_PRIORITY);
 
         let mut outputs = Vec::new();
         let start = self
@@ -3034,11 +3074,13 @@ impl ConnectionState {
             outputs.push(ConnectionOutput::TunnelData {
                 sub_headers: vec![autodetect_sub_header(&start)?],
                 data: Vec::new(),
+                priority: egfx_priority,
             });
         }
         outputs.extend(payloads.into_iter().map(|data| ConnectionOutput::TunnelData {
             sub_headers: Vec::new(),
             data,
+            priority: egfx_priority,
         }));
         if bracketed
             && let Some(stop) = self
@@ -3049,6 +3091,7 @@ impl ConnectionState {
             outputs.push(ConnectionOutput::TunnelData {
                 sub_headers: vec![autodetect_sub_header(&stop)?],
                 data: Vec::new(),
+                priority: egfx_priority,
             });
         }
         Ok(outputs)
@@ -3898,6 +3941,7 @@ impl RdpServer {
             close_timeout: CLOSE_TIMEOUT,
             connection_peer_addr: None,
             autodetect_enabled: false,
+            udp_channel_filter: None,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
@@ -4425,6 +4469,17 @@ impl RdpServer {
         self.autodetect_enabled = true;
     }
 
+    /// Chooses the dynamic channels moved onto the UDP transport, by name.
+    ///
+    /// Once the client confirmed a multitransport tunnel, the server moves the dynamic channels open
+    /// at that point with one Soft-Sync Request ([MS-RDPEDYC] 3.3.5.3.1): EGFX always, and the others
+    /// `filter` accepts (all of them without a filter, as Windows does).
+    ///
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+    pub fn set_udp_channel_filter(&mut self, filter: UdpChannelFilter) {
+        self.udp_channel_filter = Some(filter);
+    }
+
     /// Enable periodic Server Heartbeat PDUs (MS-RDPBCGR 2.2.16.1).
     ///
     /// Heartbeats ride the MCS message channel, so they are only emitted
@@ -4558,6 +4613,7 @@ impl RdpServer {
             soft_sync_negotiated: false,
             udp_migration_allowed: false,
             egfx_on_udp: false,
+            udp_channel_filter: self.udp_channel_filter.clone(),
             early_tunnel_payloads: VecDeque::new(),
             auto_reconnect_issued: false,
             pending_logon_notification: None,
@@ -5819,14 +5875,45 @@ impl RdpServer {
                             continue;
                         }
                     };
-                    if !conn.get_svc_processor::<dvc::DrdynvcServer>().is_some_and(|drdynvc| {
-                        drdynvc.is_channel_opened(channel_id)
-                            && drdynvc.tunnel_for_outgoing_channel(channel_id).is_none()
-                    }) {
-                        warn!(
-                            channel_id,
-                            "Dynamic channel is not open on the main transport, rejecting write"
-                        );
+                    let Some((tunnel, priority)) = conn.get_svc_processor::<dvc::DrdynvcServer>().and_then(|drdynvc| {
+                        drdynvc.is_channel_opened(channel_id).then(|| {
+                            (
+                                drdynvc.tunnel_for_outgoing_channel(channel_id),
+                                drdynvc.channel_priority(channel_id),
+                            )
+                        })
+                    }) else {
+                        warn!(channel_id, "Dynamic channel is not open, rejecting write");
+                        continue;
+                    };
+                    // A channel the Soft-Sync moved: its data goes over the tunnel, one Tunnel Data
+                    // PDU per DRDYNVC PDU, as the built-in channels' (`encode_drdynvc_output`)
+                    if let Some(tunnel) = tunnel {
+                        let Some(transport) =
+                            udp_transport.filter(|_| tunnel == dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                        else {
+                            warn!(channel_id, "Dynamic channel moved to a tunnel that is gone, rejecting write");
+                            continue;
+                        };
+                        let payloads = batch
+                            .into_messages()
+                            .iter()
+                            .map(ironrdp_svc::SvcMessage::encode_unframed_pdu)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(ServerError::encode)?;
+                        if !is_current() {
+                            trace!(channel_id, "Discarding stale dynamic channel write");
+                            continue;
+                        }
+                        for data in payloads {
+                            transport
+                                .send_message(
+                                    ironrdp_rdpeudp_tokio::TunnelMessage::new(Vec::new(), data).with_priority(priority),
+                                )
+                                .await;
+                        }
+                        let _ = completion.send(());
+                        drop(permit);
                         continue;
                     }
                     let Some(drdynvc_channel_id) = conn.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
@@ -6193,18 +6280,39 @@ impl RdpServer {
                         continue;
                     };
 
-                    let (messages, completion) = match msg {
+                    // The reliable UDP tunnel, for the channels living there: those the
+                    // Soft-Sync moved, and those created on it once the client switched
+                    let reliable_udp = |tunnel: Option<dvc::pdu::SoftSyncTunnelType>| {
+                        udp_transport.filter(|_| tunnel == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP))
+                    };
+                    let (messages, completion, transport) = match msg {
                         DynamicChannelMessage::Open { processor, reply } => {
                             let reserved = Arc::new(AtomicU32::new(0));
                             let id = Arc::clone(&reserved);
-                            let created = drdynvc.create_channel_boxed_with(Box::new(move |channel_id| {
-                                id.store(channel_id, Ordering::Relaxed);
-                                processor
-                            }));
+                            let build: Box<dyn FnOnce(u32) -> Box<dyn dvc::DvcServerProcessor> + Send> =
+                                Box::new(move |channel_id| {
+                                    id.store(channel_id, Ordering::Relaxed);
+                                    processor
+                                });
+                            // A Soft-Sync happens once per connection: a channel opened after it
+                            // is created on the tunnel, where the client then keeps it
+                            let tunnel = drdynvc.tunnel_for_new_channels();
+                            let (created, transport) = match reliable_udp(tunnel).zip(tunnel) {
+                                Some((transport, tunnel)) => (
+                                    drdynvc
+                                        .create_channel_boxed_with_on_tunnel(build, tunnel)
+                                        .map(|(_, create)| create),
+                                    Some(transport),
+                                ),
+                                None => (drdynvc.create_channel_boxed_with(build), None),
+                            };
                             match created {
                                 Ok(create) => {
-                                    let _ = reply.send(Ok(reserved.load(Ordering::Relaxed)));
-                                    (vec![create], None)
+                                    let channel_id = reserved.load(Ordering::Relaxed);
+                                    let priority = drdynvc.channel_priority(channel_id);
+                                    debug!(channel_id, on_tunnel = transport.is_some(), priority, "Opening dynamic channel");
+                                    let _ = reply.send(Ok(channel_id));
+                                    (vec![create], None, transport.map(|t| (t, priority)))
                                 }
                                 Err(error) => {
                                     let _ = reply.send(Err(error.to_string()));
@@ -6221,19 +6329,51 @@ impl RdpServer {
                                 let _ = completion.send(false);
                                 continue;
                             }
+                            let tunnel = drdynvc.tunnel_for_outgoing_channel(channel_id);
+                            let transport = reliable_udp(tunnel).map(|t| (t, drdynvc.channel_priority(channel_id)));
+                            if tunnel.is_some() && transport.is_none() {
+                                warn!(channel_id, "Dynamic channel on a tunnel that is gone, rejecting write");
+                                let _ = completion.send(false);
+                                continue;
+                            }
                             let messages = dvc::encode_dvc_messages(
                                 channel_id,
                                 vec![Box::new(RawDvcMessage(payload))],
                                 ChannelFlags::SHOW_PROTOCOL,
                             )
                             .map_err(ServerError::encode)?;
-                            (messages, Some(completion))
+                            (messages, Some(completion), transport)
                         }
-                        DynamicChannelMessage::Close { channel_id } => match drdynvc.close_channel(channel_id) {
-                            Some(close) => (vec![close], None),
-                            None => continue,
-                        },
+                        DynamicChannelMessage::Close { channel_id } => {
+                            // after its data, on the same path and in the same class
+                            let transport = reliable_udp(drdynvc.tunnel_for_outgoing_channel(channel_id))
+                                .map(|t| (t, drdynvc.channel_priority(channel_id)));
+                            match drdynvc.close_channel(channel_id) {
+                                Some(close) => (vec![close], None, transport),
+                                None => continue,
+                            }
+                        }
                     };
+
+                    if let Some((transport, priority)) = transport {
+                        // one Tunnel Data PDU per DRDYNVC PDU, as the built-in channels'
+                        let payloads = messages
+                            .iter()
+                            .map(ironrdp_svc::SvcMessage::encode_unframed_pdu)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(ServerError::encode)?;
+                        for data in payloads {
+                            transport
+                                .send_message(
+                                    ironrdp_rdpeudp_tokio::TunnelMessage::new(Vec::new(), data).with_priority(priority),
+                                )
+                                .await;
+                        }
+                        if let Some(completion) = completion {
+                            let _ = completion.send(true);
+                        }
+                        continue;
+                    }
 
                     let drdynvc_channel_id = conn
                         .get_channel_id_by_type::<dvc::DrdynvcServer>()
@@ -6973,6 +7113,7 @@ impl RdpServer {
                         .map(|cluster| cluster.redirected_session_id),
                     password_cookie: result.password_cookie.clone(),
                     client_info_flags: result.client_info_flags,
+                    client_early_capability_flags: result.client_early_capability_flags,
                     peer_addr: self.connection_peer_addr,
                 });
             });
@@ -7363,11 +7504,15 @@ impl RdpServer {
                     .write_all(&frame)
                     .await
                     .map_err(|e| ServerError::io("write protocol response", e))?,
-                ConnectionOutput::TunnelData { sub_headers, data } => {
+                ConnectionOutput::TunnelData {
+                    sub_headers,
+                    data,
+                    priority,
+                } => {
                     let transport =
                         udp_transport.ok_or_else(|| ServerError::reason("UDP output", "transport unavailable"))?;
                     transport
-                        .send_message(ironrdp_rdpeudp_tokio::TunnelMessage { sub_headers, data })
+                        .send_message(ironrdp_rdpeudp_tokio::TunnelMessage::new(sub_headers, data).with_priority(priority))
                         .await;
                 }
                 ConnectionOutput::MultitransportFailed => {

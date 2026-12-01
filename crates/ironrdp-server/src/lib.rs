@@ -63,6 +63,7 @@ pub use rdpei::{
     TouchEventPdu, TouchFrame,
 };
 pub use server::CredsspRelayFactory;
+pub use server::UdpChannelFilter;
 #[cfg(feature = "__test")]
 pub use server::audio_redirection_wanted;
 #[cfg(feature = "__test")]

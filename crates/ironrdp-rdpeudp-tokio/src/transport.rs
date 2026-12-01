@@ -223,18 +223,44 @@ impl<T> Drop for AbortOnDrop<T> {
 /// [MS-RDPBCGR] 1.3.9 sends over a sideband channel in use, such as a
 /// bandwidth measurement's Start and Stop and the client's results. `data`
 /// may be empty when a message carries only sub-headers.
+///
+/// `priority` orders the messages waiting for the link: those of a lower
+/// value go first, those of one value keep their order (see
+/// [`TunnelMessage::DEFAULT_PRIORITY`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelMessage {
     pub sub_headers: Vec<ironrdp_rdpemt::TunnelSubHeader>,
     pub data: Vec<u8>,
+    pub priority: u8,
+}
+
+impl TunnelMessage {
+    /// The priority of a message nobody gave one. The values follow the priority classes of
+    /// [MS-RDPEDYC] (0 to 3, the Pri field of a DVC Create Request), class 0 first: a channel's
+    /// messages take its class, so that its data keeps its order.
+    pub const DEFAULT_PRIORITY: u8 = 1;
+
+    /// The lowest priority (the last of the classes).
+    pub const LOWEST_PRIORITY: u8 = 3;
+
+    pub fn new(sub_headers: Vec<ironrdp_rdpemt::TunnelSubHeader>, data: Vec<u8>) -> Self {
+        Self {
+            sub_headers,
+            data,
+            priority: Self::DEFAULT_PRIORITY,
+        }
+    }
+
+    #[must_use]
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority.min(Self::LOWEST_PRIORITY);
+        self
+    }
 }
 
 impl From<Vec<u8>> for TunnelMessage {
     fn from(data: Vec<u8>) -> Self {
-        Self {
-            sub_headers: Vec::new(),
-            data,
-        }
+        Self::new(Vec::new(), data)
     }
 }
 
@@ -673,8 +699,9 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
     }));
 
     // Write pump: channel → RDPEMT encode → TLS
+    let link = Arc::clone(&shared);
     let write_pump_handle = AbortOnDrop::new(tokio::spawn(async move {
-        write_pump(&mut tls_write, &mut outgoing_rx).await
+        write_pump(&mut tls_write, &mut outgoing_rx, Some(link)).await
     }));
 
     info!(peer = %config.server_addr, "UDP transport established");
@@ -942,8 +969,9 @@ async fn accept_udp_after_initial_datagram<S: DatagramIo>(
     }));
 
     // Write pump: channel → RDPEMT encode → TLS
+    let link = Arc::clone(&shared);
     let write_pump_handle = AbortOnDrop::new(tokio::spawn(async move {
-        write_pump(&mut tls_write, &mut outgoing_rx).await
+        write_pump(&mut tls_write, &mut outgoing_rx, Some(link)).await
     }));
 
     info!(peer = %client_addr, "UDP transport accepted");
@@ -1014,14 +1042,60 @@ where
 /// Shared by both `connect_udp` and `accept_udp`. Returns the first failure
 /// encountered rather than only logging it, so `shutdown()` can surface it
 /// to the caller instead of the pump silently going quiet.
+///
+/// With `link` (the stream's shared state), the pump writes into TLS only while what is unsent
+/// below it stays under [`SEND_LOW_WATER`](crate::stream::SEND_LOW_WATER), and holds the
+/// other messages in one queue per priority: when the link has room, the first message of the
+/// highest priority waiting goes. A message of a higher priority (audio) then waits behind at
+/// most that much of the others (a burst of video), instead of all of it.
 async fn write_pump<W>(
     tls_write: &mut W,
     outgoing_rx: &mut mpsc::Receiver<TunnelMessage>,
+    link: Option<Arc<Mutex<SharedIo>>>,
 ) -> Result<(), UdpTransportError>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(message) = outgoing_rx.recv().await {
+    let mut queues: [std::collections::VecDeque<TunnelMessage>; TunnelMessage::LOWEST_PRIORITY as usize + 1] =
+        Default::default();
+    let mut open = true;
+    let push = |queues: &mut [std::collections::VecDeque<TunnelMessage>], message: TunnelMessage| {
+        let class = usize::from(message.priority.min(TunnelMessage::LOWEST_PRIORITY));
+        queues[class].push_back(message);
+    };
+    loop {
+        while open {
+            match outgoing_rx.try_recv() {
+                Ok(message) => push(&mut queues, message),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => open = false,
+            }
+        }
+        if queues.iter().all(std::collections::VecDeque::is_empty) {
+            if !open {
+                break;
+            }
+            match outgoing_rx.recv().await {
+                Some(message) => push(&mut queues, message),
+                None => open = false,
+            }
+            continue;
+        }
+        if let Some(link) = link.as_ref()
+            && !link_has_room(link)
+        {
+            tokio::select! {
+                () = LinkHasRoom(link) => {}
+                message = outgoing_rx.recv(), if open => match message {
+                    Some(message) => push(&mut queues, message),
+                    None => open = false,
+                },
+            }
+            continue;
+        }
+        let Some(message) = queues.iter_mut().find_map(std::collections::VecDeque::pop_front) else {
+            continue;
+        };
         let len = message.data.len();
         let sub_headers = message.sub_headers.len();
         let pdu = ironrdp_rdpemt::TunnelData {
@@ -1042,6 +1116,31 @@ where
     }
     debug!("Write pump stopped, send channel closed");
     Ok(())
+}
+
+/// Whether the write pump may write more into TLS: what is unsent below it is under the low-water
+/// mark, or the stream is closed or failed (the write then fails and says so).
+fn link_has_room(link: &Mutex<SharedIo>) -> bool {
+    link.lock()
+        .map_or(true, |shared| shared.closed || shared.error.is_some() || shared.unsent() < crate::stream::SEND_LOW_WATER)
+}
+
+/// Ready once [`link_has_room`]: the driver wakes it when the backlog it publishes drops.
+struct LinkHasRoom<'a>(&'a Mutex<SharedIo>);
+
+impl Future for LinkHasRoom<'_> {
+    type Output = ();
+
+    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+        let Ok(mut shared) = self.0.lock() else {
+            return core::task::Poll::Ready(());
+        };
+        if shared.closed || shared.error.is_some() || shared.unsent() < crate::stream::SEND_LOW_WATER {
+            return core::task::Poll::Ready(());
+        }
+        shared.backlog_waker = Some(cx.waker().clone());
+        core::task::Poll::Pending
+    }
 }
 
 /// The value a version 3 SYN binds itself to: the SHA-256 of the
@@ -1310,16 +1409,13 @@ mod tests {
             data: vec![0x07, 0x00, 0x14, 0x00],
         };
         let (tx, mut rx) = mpsc::channel(4);
-        tx.send(TunnelMessage {
-            sub_headers: vec![sub_header.clone()],
-            data: vec![0xaa, 0xbb],
-        })
+        tx.send(TunnelMessage::new(vec![sub_header.clone()], vec![0xaa, 0xbb]))
         .await
         .expect("queue message");
         drop(tx);
 
         let (mut writer, mut reader) = tokio::io::duplex(1024);
-        write_pump(&mut writer, &mut rx).await.expect("pump drains");
+        write_pump(&mut writer, &mut rx, None).await.expect("pump drains");
         drop(writer);
 
         let mut wire = Vec::new();
@@ -1327,6 +1423,76 @@ mod tests {
         let pdu: TunnelData = ironrdp_core::decode(&wire).expect("decode");
         assert_eq!(pdu.sub_headers, vec![sub_header]);
         assert_eq!(pdu.higher_layer_data, vec![0xaa, 0xbb]);
+    }
+
+    /// The higher-layer data of the Tunnel Data PDUs written, in order.
+    fn written_data(mut wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while !wire.is_empty() {
+            let pdu: ironrdp_rdpemt::TunnelData = ironrdp_core::decode(wire).expect("decode");
+            let len = ironrdp_core::Encode::size(&pdu);
+            out.push(pdu.higher_layer_data);
+            wire = &wire[len..];
+        }
+        out
+    }
+
+    /// Waiting messages go by priority, those of one priority in their order.
+    #[tokio::test]
+    async fn the_write_pump_sends_the_higher_priorities_first() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (tx, mut rx) = mpsc::channel(8);
+        for (data, priority) in [(1u8, 1u8), (2, 1), (3, 0), (4, 2), (5, 0)] {
+            tx.send(TunnelMessage::from(vec![data]).with_priority(priority))
+                .await
+                .expect("queue");
+        }
+        drop(tx);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        write_pump(&mut writer, &mut rx, None).await.expect("pump drains");
+        drop(writer);
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).await.expect("read back");
+        assert_eq!(written_data(&wire), vec![vec![3], vec![5], vec![1], vec![2], vec![4]]);
+    }
+
+    /// While the link holds its low-water mark unsent, the pump waits, and the audio sent
+    /// meanwhile goes before the video that was waiting.
+    #[tokio::test]
+    async fn the_write_pump_waits_for_the_link_and_lets_audio_pass() {
+        use tokio::io::AsyncReadExt as _;
+
+        let link = Arc::new(Mutex::new(SharedIo::new()));
+        link.lock().unwrap().backlog = crate::stream::SEND_LOW_WATER;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let pump_link = Arc::clone(&link);
+        let pump = tokio::spawn(async move { write_pump(&mut writer, &mut rx, Some(pump_link)).await });
+
+        tx.send(TunnelMessage::from(vec![1]).with_priority(1)).await.expect("queue");
+        tx.send(TunnelMessage::from(vec![2]).with_priority(1)).await.expect("queue");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), reader.read(&mut byte)).await.is_err(),
+            "nothing written while the link is full"
+        );
+
+        tx.send(TunnelMessage::from(vec![3]).with_priority(0)).await.expect("queue");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // the driver publishes a backlog below the mark, and wakes the pump
+        let waker = {
+            let mut shared = link.lock().unwrap();
+            shared.backlog = 0;
+            shared.backlog_waker.take()
+        };
+        waker.expect("the pump waits for the link").wake();
+        drop(tx);
+        pump.await.expect("join").expect("pump drains");
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).await.expect("read back");
+        assert_eq!(written_data(&wire), vec![vec![3], vec![1], vec![2]]);
     }
 
     /// `recv` keeps its old shape and drops sub-headers; `recv_message` keeps them.
@@ -1343,6 +1509,7 @@ mod tests {
                 data: vec![0x01],
             }],
             data: vec![0x02],
+            priority: TunnelMessage::DEFAULT_PRIORITY,
         };
 
         incoming_tx.send(message.clone()).await.expect("queue");
@@ -1369,6 +1536,7 @@ mod tests {
                 data: vec![0; data_len],
             }],
             data: Vec::new(),
+            priority: TunnelMessage::DEFAULT_PRIORITY,
         };
 
         // 4 (tunnel header) + 2 (sub-header header) + 249 = 255.
