@@ -2005,7 +2005,9 @@ fn create_gcc_blocks(
 ) -> gcc::ServerGccBlocks {
     gcc::ServerGccBlocks {
         core: gcc::ServerCoreData {
-            version: gcc::RdpVersion::V5_PLUS,
+            // RDP 10.7 (Windows Server 2019 and later announce 10.x): Microsoft clients enable
+            // features by the server's version, which RDP 5 leaves off
+            version: gcc::RdpVersion::V10_7,
             optional_data: gcc::ServerCoreOptionalData {
                 client_requested_protocols: Some(requested),
                 early_capability_flags: skip_channel_join
