@@ -2364,13 +2364,14 @@ impl PendingConnection {
                         }
                     };
                     let mut framed = TokioFramed::new(accept);
-                    complete_security_upgrade(
+                    // boxed: the future of sspi's CredSSP server is large
+                    Box::pin(complete_security_upgrade(
                         security,
                         credssp_relay,
                         &mut framed,
                         &mut acceptor,
                         &mut credentials_handler,
-                    )
+                    ))
                     .await?;
                     Ok(Some(NegotiatedConnection {
                         transport: NegotiatedTransport::Tls(Box::new(framed)),
@@ -2384,13 +2385,14 @@ impl PendingConnection {
                 // tls_acceptor.accept on it.
                 TransportTls::AlreadyDone => {
                     let mut framed = TokioFramed::new(stream);
-                    complete_security_upgrade(
+                    // boxed: the future of sspi's CredSSP server is large
+                    Box::pin(complete_security_upgrade(
                         security,
                         credssp_relay,
                         &mut framed,
                         &mut acceptor,
                         &mut credentials_handler,
-                    )
+                    ))
                     .await?;
                     Ok(Some(NegotiatedConnection {
                         transport: NegotiatedTransport::Offloaded(framed),

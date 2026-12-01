@@ -77,10 +77,7 @@ pub enum CredsspAuth {
 
 impl From<KerberosConfig> for sspi::KerberosConfig {
     fn from(val: KerberosConfig) -> Self {
-        sspi::KerberosConfig {
-            kdc_resolution: val.kdc_resolution.into(),
-            client_computer_name: val.hostname,
-        }
+        sspi::KerberosConfig::new(val.kdc_resolution.into(), val.hostname)
     }
 }
 
@@ -332,6 +329,8 @@ impl CredsspSequence {
                         pin: pin.as_bytes().to_vec().into(),
                         private_key,
                         scard_type,
+                        // the KDC's certificate is checked against the system's trust store
+                        ca_cert: None,
                     };
                     sspi::Credentials::SmartCard(Box::new(identity))
                 }
@@ -357,11 +356,11 @@ impl CredsspSequence {
                     None => Box::new(sspi::ntlm::NtlmConfig::default()),
                 };
                 debug!(?protocol_config, kerberos_only);
-                credssp::ClientMode::Negotiate(sspi::NegotiateConfig {
+                credssp::ClientMode::Negotiate(sspi::NegotiateConfig::new(
                     protocol_config,
-                    package_list: kerberos_only.then(|| "kerberos".to_owned()),
-                    client_computer_name: server_name,
-                })
+                    kerberos_only.then(|| "kerberos".to_owned()),
+                    server_name,
+                ))
             }
         };
 

@@ -314,7 +314,8 @@ where
     H: ConnectionSetupHandler,
 {
     if acceptor.should_perform_credssp() {
-        perform_credssp_step(
+        // boxed: the future of sspi's CredSSP server is large
+        Box::pin(perform_credssp_step(
             framed,
             acceptor,
             network_client,
@@ -322,7 +323,7 @@ where
             public_key,
             kerberos_config,
             credentials_handler,
-        )
+        ))
         .await
     } else {
         Ok(())

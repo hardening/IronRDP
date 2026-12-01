@@ -1,5 +1,7 @@
 use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
-use ironrdp_connector::sspi::credssp::{CredSspServer, CredentialsProxy, ServerMode, ServerState, TsRequest};
+use ironrdp_connector::sspi::credssp::{
+    CredSspServer, CredentialsProxy, DelegatedCredentials, ServerMode, ServerState, TsRequest,
+};
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::sspi::ntlm::NtlmConfig;
 use ironrdp_connector::sspi::{AuthIdentity, Username};
@@ -147,7 +149,9 @@ impl CredentialsProxy for KnownUser {
 
 /// Runs the connector's CredSSP exchange to completion against sspi's NTLM server and
 /// returns the credentials the server decrypted from `TSCredentials`.
-fn delegated_credentials(mut connector: ClientConnector, flags: nego::ResponseFlags) -> AuthIdentity {
+/// The identity the CredSSP server reports, and whether the client delegated empty credentials (Restricted Admin): the
+/// server then reports the user NTLM authenticated, without a password.
+fn delegated_credentials(mut connector: ClientConnector, flags: nego::ResponseFlags) -> (AuthIdentity, bool) {
     const PUBLIC_KEY: &[u8] = &[0x42; 32];
 
     send_request(&mut connector);
@@ -191,7 +195,13 @@ fn delegated_credentials(mut connector: ClientConnector, flags: nego::ResponseFl
         };
         match reply {
             ServerState::ReplyNeeded(next) => request = next,
-            ServerState::Finished(identity) => return identity,
+            ServerState::Finished(identity) => {
+                let restricted_admin = matches!(
+                    server.delegated_credentials(),
+                    Some(DelegatedCredentials::RestrictedAdmin)
+                );
+                return (identity, restricted_admin);
+            }
         }
     }
 }
@@ -199,15 +209,16 @@ fn delegated_credentials(mut connector: ClientConnector, flags: nego::ResponseFl
 // oracle: spec MS-CSSP 2.2.1.2.1, Restricted Admin sends TSPasswordCreds with empty fields
 #[test]
 fn restricted_admin_credssp_delegates_empty_credentials() {
-    let identity = delegated_credentials(
+    let (identity, restricted_admin) = delegated_credentials(
         connector().with_restricted_admin().unwrap(),
         nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED,
     );
-    assert_eq!(identity.username, Username::new("", None).unwrap());
+    assert!(restricted_admin);
     assert_eq!(identity.password.as_ref(), "");
 
     // Control: ordinary NLA through the same exchange delegates the password.
-    let identity = delegated_credentials(connector(), nego::ResponseFlags::empty());
+    let (identity, restricted_admin) = delegated_credentials(connector(), nego::ResponseFlags::empty());
+    assert!(!restricted_admin);
     assert_eq!(identity.username, Username::new("test", Some("example.test")).unwrap());
     assert_eq!(identity.password.as_ref(), "secret-sentinel");
 }
