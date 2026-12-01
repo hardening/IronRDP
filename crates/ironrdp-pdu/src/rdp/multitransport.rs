@@ -30,15 +30,15 @@ pub enum RequestedProtocol {
     UdpFecR = 0x0001,
     /// Lossy UDP transport (RDPEUDP + DTLS, with forward error correction).
     ///
-    /// `INITIATE_REQUEST_PROTOCOL_UDPFECL`
-    UdpFecL = 0x0002,
+    /// `INITIATE_REQUEST_PROTOCOL_UDPFECL` (MS-RDPBCGR 2.2.15.1: 0x04, the value mstsc checks too)
+    UdpFecL = 0x0004,
 }
 
 impl RequestedProtocol {
     fn from_u16(val: u16) -> Option<Self> {
         match val {
             0x0001 => Some(Self::UdpFecR),
-            0x0002 => Some(Self::UdpFecL),
+            0x0004 => Some(Self::UdpFecL),
             _ => None,
         }
     }
@@ -342,6 +342,13 @@ mod tests {
         let encoded = ironrdp_core::encode_vec(&original).unwrap();
         let decoded = ironrdp_core::decode::<MultitransportRequestPdu>(&encoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn requested_protocol_values() {
+        assert_eq!(RequestedProtocol::from_u16(0x0001), Some(RequestedProtocol::UdpFecR));
+        assert_eq!(RequestedProtocol::from_u16(0x0004), Some(RequestedProtocol::UdpFecL));
+        assert_eq!(RequestedProtocol::from_u16(0x0002), None);
     }
 
     #[test]
