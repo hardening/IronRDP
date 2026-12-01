@@ -26,6 +26,10 @@ pub use input::{KeyboardEvent, MouseButton, MouseEvent};
 pub use schedule::{LinkState, TimerConfig};
 pub use x224::encode_disconnect_provider_ultimatum;
 
+/// Accepts, by name, a dynamic channel to move onto the UDP transport; see
+/// [`ServerActiveStage::set_udp_channel_filter`].
+pub type UdpChannelFilter = alloc::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub type ServerSessionResult<T> = Result<T, ServerSessionError>;
 
 #[non_exhaustive]

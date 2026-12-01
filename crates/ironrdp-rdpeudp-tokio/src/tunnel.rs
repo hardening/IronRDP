@@ -172,10 +172,8 @@ where
                 TunnelEvent::Data { sub_headers, data } => {
                     let responses = auto_detect.handle(&sub_headers, data.len());
                     if !responses.is_empty() {
-                        let reply = TunnelMessage {
-                            sub_headers: responses,
-                            data: Vec::new(),
-                        };
+                        // the first class: ahead of the data waiting for the link
+                        let reply = TunnelMessage::new(responses, Vec::new()).with_priority(0);
                         if reply_tx.send(reply).await.is_err() {
                             debug!("Write pump gone, stopping read pump");
                             return Ok(());
@@ -186,7 +184,7 @@ where
                         sub_headers = sub_headers.len(),
                         "Forwarding tunnel data"
                     );
-                    if data_tx.send(TunnelMessage { sub_headers, data }).await.is_err() {
+                    if data_tx.send(TunnelMessage::new(sub_headers, data)).await.is_err() {
                         debug!("Tunnel data receiver dropped, stopping read pump");
                         // Application dropped the receiver
                         return Ok(());

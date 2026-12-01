@@ -225,7 +225,7 @@ where
         tunnel_data_loop(&mut read, &mut tunnel, &incoming_tx, &reply_tx).await
     }));
     let write_pump_handle = AbortOnDrop::new(tokio::spawn(async move {
-        let result = write_pump(&mut write, &mut outgoing_rx).await;
+        let result = write_pump(&mut write, &mut outgoing_rx, None).await;
         if let Err(error) = tokio::io::AsyncWriteExt::shutdown(&mut write).await {
             debug!(%error, "Closing the stream tunnel's write half failed");
         }
