@@ -253,6 +253,16 @@ impl RdpemtTunnel {
                 }
             }
 
+            // mstsc (Windows 10/11) sends its CreateRequest twice, the second right after the
+            // first, as two TLS records. The repeat is ignored: it changes nothing, and mstsc
+            // carries on with the one CreateResponse.
+            (TunnelState::Established, Side::Server, TunnelPdu::CreateRequest(req))
+                if req.request_id == self.config.request_id
+                    && bool::from(req.security_cookie.ct_eq(&self.config.security_cookie)) =>
+            {
+                debug!(request_id = req.request_id, "Repeated tunnel create request ignored");
+            }
+
             // Either side in Established receives Data
             (TunnelState::Established, _, TunnelPdu::Data(data_pdu)) => {
                 trace!(

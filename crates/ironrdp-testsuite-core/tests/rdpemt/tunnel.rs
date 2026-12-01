@@ -375,6 +375,50 @@ fn handle_create_request_on_established_client_fails() {
     assert!(result.is_err());
 }
 
+fn established_server() -> RdpemtTunnel {
+    let mut tunnel = RdpemtTunnel::server(test_config());
+    let request = TunnelCreateRequest {
+        request_id: 7,
+        security_cookie: test_config().security_cookie,
+    };
+    tunnel
+        .handle_pdu(&ironrdp_core::encode_vec(&request).expect("encode"))
+        .expect("handle ok");
+    let _response = tunnel.poll_pdu().expect("CreateResponse");
+    let _event = tunnel.poll_event();
+    tunnel
+}
+
+/// mstsc sends its CreateRequest twice.
+#[test]
+fn a_repeated_create_request_is_ignored_by_an_established_server() {
+    let mut tunnel = established_server();
+    let request = TunnelCreateRequest {
+        request_id: 7,
+        security_cookie: test_config().security_cookie,
+    };
+    tunnel
+        .handle_pdu(&ironrdp_core::encode_vec(&request).expect("encode"))
+        .expect("repeat accepted");
+    assert!(tunnel.is_established());
+    assert!(tunnel.poll_pdu().is_none());
+    assert!(tunnel.poll_event().is_none());
+}
+
+#[test]
+fn a_different_create_request_on_an_established_server_fails() {
+    let mut tunnel = established_server();
+    let mut security_cookie = test_config().security_cookie;
+    security_cookie[0] ^= 1;
+    let request = TunnelCreateRequest {
+        request_id: 7,
+        security_cookie,
+    };
+    assert!(tunnel
+        .handle_pdu(&ironrdp_core::encode_vec(&request).expect("encode"))
+        .is_err());
+}
+
 #[test]
 fn send_data_on_failed_tunnel_fails() {
     let mut tunnel = RdpemtTunnel::client(test_config());
