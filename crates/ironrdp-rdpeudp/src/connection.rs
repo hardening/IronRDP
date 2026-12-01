@@ -169,6 +169,9 @@ impl Default for ConnectionConfig {
 /// RDP-UDP2 transport layer is set to 1232 bytes." The v1 handshake still
 /// negotiates `uUpStreamMtu` and `uDownStreamMtu` in the range 1132 to 1232,
 /// so the effective limit is whichever of the two is smaller.
+/// Where Windows starts the MS-RDPEUDP2 data sequence numbers, and so do we (FreeRDP too).
+const V2_INITIAL_DATA_SEQ: u64 = 100;
+
 const RDPEUDP2_MTU: usize = 1232;
 
 /// What a data packet spends on framing before any payload: the
@@ -415,6 +418,11 @@ pub struct RdpeudpConnection {
 
     /// Next `snCoded` for a version 1/2 Source Packet (MS-RDPEUDP 3.1.5.1.4).
     v1_next_coded: u32,
+    /// The 16-bit data sequence number the peer's MS-RDPEUDP2 data starts at, from its first data
+    /// packet: Windows clients do not start it at their SYN's `snInitialSequenceNumber` + 1.
+    /// Whether the receive window starts where the peer's MS-RDPEUDP2 data does: that is only
+    /// known from its first data packet, the SYN's sequence numbers do not carry over.
+    v2_recv_anchored: bool,
     /// Datagrams sent since the last `RDPUDP_ACK_OF_ACKVECTOR_HEADER` (MS-RDPEUDP 2.2.2.6).
     v1_since_ack_of_acks: u32,
     /// A Congestion Notification was seen; the next Source Packet must carry CWR (MS-RDPEUDP 3.1.1.8).
@@ -641,6 +649,7 @@ impl RdpeudpConnection {
             remote_timestamp_ref: 0,
             wire_buf: Vec::with_capacity(1400),
             v1_next_coded: 0,
+            v2_recv_anchored: false,
             v1_since_ack_of_acks: 0,
             v1_cwr_pending: false,
             v1_last_cn_reaction: None,
@@ -1348,8 +1357,8 @@ impl RdpeudpConnection {
             }
         }
 
-        if v2 && Self::is_first_v2_data_packet(wire) {
-            debug!("First v2 data packet completes the handshake");
+        if v2 && let Some(first_seq) = Self::first_v2_data_seq(wire) {
+            debug!(first_seq, "First v2 data packet completes the handshake");
             self.sample_handshake_rtt(now);
             self.transition_to_established(now);
             return self.handle_v2_packet(wire, now);
@@ -1362,22 +1371,50 @@ impl RdpeudpConnection {
         ))
     }
 
-    /// Whether `wire` is the client's first v2 data packet: it carries data
-    /// on channel sequence number 1, where MS-RDPEUDP2 numbering starts.
-    /// Short v1 datagrams can decode as v2 packets too, that is what rules
-    /// them out. `wire` is left as it is (`decode_with_prefix` swaps bytes in
+    /// If `wire` is the client's first v2 data packet (data on channel sequence number 1, where
+    /// MS-RDPEUDP2 numbering starts), the data sequence number its data starts at: its
+    /// `AckOfAcks` when that comes before its own number (the sender has nothing unacknowledged
+    /// below it), else its own. Short v1 datagrams can decode as v2 packets too, the channel
+    /// data is what rules them out. `wire` is left as it is (`decode_with_prefix` swaps bytes in
     /// place).
-    fn is_first_v2_data_packet(wire: &[u8]) -> bool {
+    fn first_v2_data_seq(wire: &[u8]) -> Option<u16> {
         let mut copy = wire.to_vec();
-        let Ok((_, packet_bytes)) = decode_with_prefix(&mut copy) else {
-            return false;
-        };
-        decode::<V2Packet>(packet_bytes).is_ok_and(|packet| {
-            packet.data_header.is_some()
-                && packet
-                    .data_body
-                    .is_some_and(|body| body.channel_seq_num == 1 && !body.data.is_empty())
+        let (_, packet_bytes) = decode_with_prefix(&mut copy).ok()?;
+        let packet = decode::<V2Packet>(packet_bytes).ok()?;
+        packet
+            .data_body
+            .as_ref()
+            .is_some_and(|body| body.channel_seq_num == 1 && !body.data.is_empty())
+            .then_some(())?;
+        Self::v2_data_start(&packet)
+    }
+
+    /// Where the sender of this data packet starts its data sequence numbers: Windows announces
+    /// it in the AckOfAcks of its first packets, else it is the packet's own number.
+    fn v2_data_start(packet: &V2Packet) -> Option<u16> {
+        let data_seq = packet.data_header.as_ref()?.data_seq_num;
+        Some(match packet.ack_of_acks {
+            Some(aoa) if data_seq.wrapping_sub(aoa.ack_of_acks_seq_num) < 0x8000 => aoa.ack_of_acks_seq_num,
+            _ => data_seq,
         })
+    }
+
+    /// Start the receive window at the peer's first data packet, see `v2_recv_anchored`.
+    /// Until then, an AckOfAcks has nothing to move.
+    fn anchor_v2_recv_window(&mut self, packet: &V2Packet) {
+        if self.v2_recv_anchored || self.wire_is_v1() {
+            return;
+        }
+        let Some(start) = Self::v2_data_start(packet) else {
+            return;
+        };
+        let (Some(params), Some(recv_window)) = (self.params.as_ref(), self.recv_window.as_mut()) else {
+            return;
+        };
+        let base = (recv_window.base_seq() & !0xffff) | u64::from(start);
+        debug!(start, "Receive window anchored at the peer's first data packet");
+        *recv_window = RecvWindow::new(base, 1, params.log_window_size);
+        self.v2_recv_anchored = true;
     }
 
     /// Build and enqueue the client's final ACK.
@@ -1451,8 +1488,14 @@ impl RdpeudpConnection {
             .as_ref()
             .expect("params must be set before transitioning to established");
 
-        // Data sequence numbers start at ISN + 1
-        let local_initial_data_seq = u64::from(params.local_isn) + 1;
+        // MS-RDPEUDP data sequence numbers start at ISN + 1. The SYN's numbers do not carry over
+        // to MS-RDPEUDP2's 16-bit space: ours start at 100, as Windows numbers them (it drops
+        // data far from there), the high bits ours to choose.
+        let local_initial_data_seq = match params.wire {
+            WireFormat::V2 => ((u64::from(params.local_isn) + 1) & !0xffff) | V2_INITIAL_DATA_SEQ,
+            WireFormat::V1 { .. } => u64::from(params.local_isn) + 1,
+        };
+        // For MS-RDPEUDP2, a placeholder until `anchor_v2_recv_window`
         let remote_initial_data_seq = u64::from(params.remote_isn) + 1;
 
         // MS-RDPEUDP2 numbers channel data from 1. MS-RDPEUDP (3.1.1.2) has a single
@@ -1461,8 +1504,10 @@ impl RdpeudpConnection {
             WireFormat::V1 { .. } => (local_initial_data_seq, remote_initial_data_seq),
             WireFormat::V2 => (1u64, 1u64),
         };
-        if let WireFormat::V1 { .. } = params.wire {
-            self.v1_next_coded = params.local_isn.wrapping_add(1);
+        match params.wire {
+            WireFormat::V1 { .. } => self.v1_next_coded = params.local_isn.wrapping_add(1),
+            // The first data packets announce where our numbers start, as Windows and FreeRDP do
+            WireFormat::V2 => self.pending_ack_of_acks = Some(local_initial_data_seq),
         }
 
         debug!(
@@ -1519,8 +1564,12 @@ impl RdpeudpConnection {
             self.process_ack_vector(ack_vector, &packet.header, now);
         }
 
+        self.anchor_v2_recv_window(&packet);
+
         // Process AckOfAcks (advance recv window base)
-        if let Some(ref aoa) = packet.ack_of_acks {
+        if let Some(ref aoa) = packet.ack_of_acks
+            && self.v2_recv_anchored
+        {
             self.process_ack_of_acks(aoa);
         }
 
@@ -1632,9 +1681,16 @@ impl RdpeudpConnection {
         let reference = send_window.next_data_seq().saturating_sub(1);
         let base = seq::reconstruct_seq(ack_vector.base_seq_num, reference);
 
+        // The vector starts at the peer's first missing packet ([MS-RDPEUDP2]
+        // 3.1.1.2.2): everything below its base has arrived. Windows sends
+        // its vectors that way, so the packets below are acknowledged nowhere else.
+        let mut newly_acked_bytes = match base.checked_sub(1) {
+            Some(below) => send_window.mark_received_through(below),
+            None => 0,
+        };
+
         // Walk the ack vector entries and mark packets received/not-received
         let mut current_seq = base;
-        let mut newly_acked_bytes: u64 = 0;
 
         // Timing for the highest packet this vector acknowledges, taken as we
         // go because resolving an entry drains it out of the window. Karn's
@@ -1776,8 +1832,12 @@ impl RdpeudpConnection {
         let reference_data = recv_window.highest_seq();
         let data_seq = seq::reconstruct_seq(dh.data_seq_num, reference_data);
 
+        // ChannelSeqNum goes 65535 -> 1 (see `channel_seq_to_wire`)
         let reference_channel = recv_window.next_channel_seq();
-        let channel_seq = seq::reconstruct_seq(db.channel_seq_num, reference_channel);
+        let Some(channel_seq) = seq::channel_seq_from_wire(db.channel_seq_num, reference_channel) else {
+            warn!(data_seq, "Data packet with ChannelSeqNum 0, dropped");
+            return;
+        };
 
         // Record the packet in the receive window
         let is_new = recv_window.receive(data_seq, channel_seq, db.data.clone());
@@ -2072,7 +2132,7 @@ impl RdpeudpConnection {
             }),
             ack_vector,
             data_body: Some(DataBody {
-                channel_seq_num: seq::truncate_seq(channel_seq),
+                channel_seq_num: seq::channel_seq_to_wire(channel_seq),
                 data,
             }),
         };
@@ -2226,9 +2286,20 @@ impl RdpeudpConnection {
     /// still an accurate description of everything up to where it stops, and
     /// the next acknowledgment picks up wherever the window has moved by
     /// then.
+    ///
+    /// The vector starts at the first missing sequence number, as
+    /// [MS-RDPEUDP2] 3.1.1.2.2 has it, and everything below its base counts
+    /// as received. Windows App's stack (rdpnanoTransport.dll) closes the
+    /// connection on a vector whose first entry is a received run ("the
+    /// first element should not be an ACK").
     fn build_ack_vector_payload(&self, recv_window: &RecvWindow, now: MonotonicInstant) -> AckVectorPayload {
         let received_at = self.ack_delay_started_at.unwrap_or(now);
-        let ack_vec = recv_window.ack_vector();
+        let mut ack_vec = recv_window.ack_vector();
+        let mut base_seq = recv_window.base_seq();
+        if let Some(&(true, received)) = ack_vec.first() {
+            base_seq += received;
+            ack_vec.remove(0);
+        }
         let mut entries: Vec<AckVectorEntry> = Vec::new();
 
         // RunLength entries have a 6-bit length field (max 63).
@@ -2249,7 +2320,7 @@ impl RdpeudpConnection {
         }
 
         AckVectorPayload {
-            base_seq_num: seq::truncate_seq(recv_window.base_seq()),
+            base_seq_num: seq::truncate_seq(base_seq),
             timestamp: Some(seq::truncate_timestamp(Self::timestamp_units(received_at))),
             // MS-RDPEUDP2 2.2.1.2.6 reserves 255 to mean "invalid, MUST NOT
             // be used", unlike the cumulative payload's equivalent above.
@@ -2732,6 +2803,25 @@ impl core::fmt::Debug for RdpeudpConnection {
 mod tests {
     use super::*;
 
+    /// mstsc's first MS-RDPEUDP2 data packet (a TLS ClientHello) after a version 3 SYN whose
+    /// `snInitialSequenceNumber` was 0xcbfc4ea9: its data starts at 0x0064, not at the ISN + 1.
+    #[test]
+    fn first_v2_data_seq_of_a_windows_client() {
+        let hex = concat!(
+            "0014c1010a0064e06400010016030300940100009003036b0d670cf6738745bc",
+            "a60dbcacc447967919bb1959a6ec10193082aa13f36bc300002ac02cc02bc030",
+            "c02f009f009ec024c023c028c027c00ac009c014c013009d009c003d003c0035",
+            "002f000a0100003d000a00080006001d00170018000b00020100000d001a0018",
+            "0804080508060401050102010403050302030202060106030023000000170000",
+            "ff01000100",
+        );
+        let wire: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(RdpeudpConnection::first_v2_data_seq(&wire), Some(0x0064));
+    }
+
     /// The worst data packet this connection can build still fits the MTU.
     ///
     /// `PIGGYBACK_RESERVE` is arithmetic over payload sizes that live in
@@ -2821,6 +2911,73 @@ mod tests {
             payload.entries.len()
         );
         encode_vec(&payload).expect("a truncated vector must still encode");
+    }
+
+    /// The vector starts at the first missing packet: the received run
+    /// below it is covered by the base, and Windows App's stack closes the
+    /// connection on a vector whose first entry is a received run.
+    #[test]
+    fn ack_vector_starts_at_the_first_missing_packet() {
+        let conn = RdpeudpConnection::new(Side::Server, test_config());
+
+        let mut recv_window = RecvWindow::new(100, 1, 6);
+        for seq in [100, 101, 103] {
+            recv_window.receive_without_payload(seq);
+        }
+
+        let payload = conn.build_ack_vector_payload(&recv_window, MonotonicInstant::from_millis(0));
+
+        assert_eq!(payload.base_seq_num, 102);
+        assert_eq!(
+            payload.entries,
+            [
+                AckVectorEntry::RunLength {
+                    received: false,
+                    length: 1
+                },
+                AckVectorEntry::RunLength {
+                    received: true,
+                    length: 1
+                },
+            ]
+        );
+    }
+
+    /// A peer's vector acknowledges everything below its base as well.
+    #[test]
+    fn a_peer_ack_vector_acknowledges_the_packets_below_its_base() {
+        let mut conn = RdpeudpConnection::new(Side::Server, test_config());
+        let now = MonotonicInstant::from_millis(0);
+        let mut send_window = SendWindow::new(100, 1, 6);
+        for _ in 0..4 {
+            send_window.push(vec![0; 10], now);
+        }
+        conn.send_window = Some(send_window);
+
+        let vector = AckVectorPayload {
+            base_seq_num: 102,
+            timestamp: None,
+            send_ack_time_gap_ms: None,
+            entries: vec![
+                AckVectorEntry::RunLength {
+                    received: false,
+                    length: 1,
+                },
+                AckVectorEntry::RunLength {
+                    received: true,
+                    length: 1,
+                },
+            ],
+        };
+        let header = V2Header {
+            flags: V2Flags::ACKVEC,
+            log_window_size: 6,
+        };
+        conn.process_ack_vector(&vector, &header, MonotonicInstant::from_millis(10));
+
+        let send_window = conn.send_window.as_ref().expect("send window");
+        let pending: Vec<u64> = send_window.pending_entries().map(|entry| entry.data_seq).collect();
+        assert_eq!(pending, [102]);
     }
 
     /// Both ACK builders must report the real receive-to-send gap, not a
