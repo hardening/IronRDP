@@ -26,6 +26,17 @@ use tracing::{debug, trace};
 /// `driver::READ_BUF_HIGH_WATER`'s reasoning on the other direction.
 pub(crate) const WRITE_BUF_HIGH_WATER: usize = 1 << 20;
 
+/// How many unsent bytes the tunnel's write pump lets pile up below TLS
+/// ([`SharedIo::unsent`]) before it waits.
+///
+/// Below TLS, the bytes are a stream: nothing there can be reordered, so a
+/// message written behind a large backlog (a burst of video) waits for all
+/// of it. The pump keeps that backlog at about this much and holds the rest
+/// of its messages above TLS, in priority order, where a message of a
+/// higher priority (audio) can still go first. Enough for a couple of
+/// datagrams more than the congestion window lets out at once.
+pub(crate) const SEND_LOW_WATER: usize = 16 * 1024;
+
 // ════════════════════════════════════════════════════════════════════
 // SharedIo
 // ════════════════════════════════════════════════════════════════════
@@ -75,6 +86,16 @@ pub(crate) struct SharedIo {
     /// wake happened to reach it.
     pub(crate) write_room_waker: Option<Waker>,
 
+    /// The bytes the connection holds unsent (its send buffer, behind the
+    /// congestion window), and a write the driver holds for its retry:
+    /// published by the driver at each turn of its loop.
+    pub(crate) backlog: usize,
+
+    /// Waker registered by the tunnel's write pump while the backlog (this
+    /// plus `write_buf`) is at or over [`SEND_LOW_WATER`]. Fired by the
+    /// driver once it is below.
+    pub(crate) backlog_waker: Option<Waker>,
+
     /// Fatal error from the driver (propagated to reads/writes).
     pub(crate) error: Option<io::ErrorKind>,
 
@@ -92,9 +113,16 @@ impl SharedIo {
             flush_waker: None,
             read_drained_waker: None,
             write_room_waker: None,
+            backlog: 0,
+            backlog_waker: None,
             error: None,
             closed: false,
         }
+    }
+
+    /// What was written and hasn't gone out: `write_buf` and the driver's [`Self::backlog`].
+    pub(crate) fn unsent(&self) -> usize {
+        self.write_buf.len() + self.backlog
     }
 
     /// Mark the connection closed and wake every task that might be
@@ -119,6 +147,7 @@ impl SharedIo {
             self.flush_waker.take(),
             self.read_drained_waker.take(),
             self.write_room_waker.take(),
+            self.backlog_waker.take(),
         ]
         .into_iter()
         .flatten()

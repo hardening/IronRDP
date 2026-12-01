@@ -124,7 +124,16 @@ impl DvcProcessor for GfxDvcBridge {
     }
 }
 
-impl DvcServerProcessor for GfxDvcBridge {}
+impl DvcServerProcessor for GfxDvcBridge {
+    /// The client refused the channel: the pipeline is closed (its handler's `on_close`), as if the channel had been
+    /// opened and closed, so that a display waiting for it draws with bitmap updates instead.
+    fn creation_failed(&mut self, channel_id: u32, _status: ironrdp_dvc::pdu::CreationStatus) {
+        self.inner
+            .lock()
+            .expect("GfxServerHandle mutex poisoned")
+            .close(channel_id)
+    }
+}
 
 /// Message for routing EGFX PDUs to the wire via `ServerEvent`.
 #[derive(Debug)]

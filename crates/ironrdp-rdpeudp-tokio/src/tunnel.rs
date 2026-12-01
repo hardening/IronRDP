@@ -164,7 +164,7 @@ where
                         sub_headers = sub_headers.len(),
                         "Forwarding tunnel data"
                     );
-                    if data_tx.send(TunnelMessage { sub_headers, data }).await.is_err() {
+                    if data_tx.send(TunnelMessage::new(sub_headers, data)).await.is_err() {
                         debug!("Tunnel data receiver dropped, stopping read pump");
                         // Application dropped the receiver
                         return Ok(());

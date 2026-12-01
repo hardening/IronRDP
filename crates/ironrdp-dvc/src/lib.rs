@@ -99,6 +99,14 @@ pub trait DvcProcessor: AsAny + Send {
     /// The name of the channel, e.g. "Microsoft::Windows::RDS::DisplayControl"
     fn channel_name(&self) -> &str;
 
+    /// The channel's priority class ([MS-RDPEDYC] 2.2.2.1, 0 to 3, class 0 first): where the
+    /// server's sender holds messages waiting for the link, those of a higher class (a lower
+    /// value) go first, a channel's own keeping their order. Audio wants 0, so that it doesn't
+    /// wait behind a burst of graphics.
+    fn priority(&self) -> u8 {
+        1
+    }
+
     /// Returns the maximum complete, reassembled message size accepted by this channel.
     ///
     /// This limit is checked before DVC fragments are retained for reassembly.

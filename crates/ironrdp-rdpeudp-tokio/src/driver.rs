@@ -170,6 +170,7 @@ impl<S: DatagramIo> Driver<S> {
         self.drain_transmits().await?;
 
         loop {
+            self.publish_backlog();
             let timeout = self
                 .conn
                 .poll_timeout()
@@ -323,6 +324,24 @@ impl<S: DatagramIo> Driver<S> {
             trace!(len = bytes.len(), "Sent datagram");
         }
         Ok(())
+    }
+
+    /// Publish what the connection holds unsent for the tunnel's write pump,
+    /// waking it once that and `write_buf` are below its low-water mark.
+    fn publish_backlog(&mut self) {
+        let backlog = self.conn.unsent_bytes() + self.pending_write.as_ref().map_or(0, Vec::len);
+        let waker = {
+            let Ok(mut shared) = self.shared.lock() else { return };
+            shared.backlog = backlog;
+            if shared.unsent() < crate::stream::SEND_LOW_WATER {
+                shared.backlog_waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Hand `data` to the connection's send queue, or hold it in

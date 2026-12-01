@@ -971,6 +971,13 @@ impl RdpeudpConnection {
         self.state == State::Closed
     }
 
+    /// The bytes [`Self::send`] queued that haven't gone out yet (held back by the congestion
+    /// or the send window): what a caller writing ahead of the link has piled up here, where
+    /// nothing can be reordered any more.
+    pub fn unsent_bytes(&self) -> usize {
+        self.send_buffer.iter().map(Vec::len).sum()
+    }
+
     /// Current smoothed RTT estimate, if available.
     pub fn srtt(&self) -> Option<Duration> {
         self.rtt.srtt()
