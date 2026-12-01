@@ -46,7 +46,8 @@ impl DvcProcessor for DisplayControlServer {
         CHANNEL_NAME
     }
 
-    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        debug!(channel_id, capabilities = ?self.capabilities, "Sending DisplayControl capabilities");
         let pdu: DisplayControlPdu = self.capabilities.into();
 
         Ok(vec![Box::new(pdu)])

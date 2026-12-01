@@ -1,5 +1,6 @@
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -28,8 +29,12 @@ use crate::autodetect::{self, AutoDetectManager, AutoDetectOutcome, RTT_PROBE_MA
 use crate::heartbeat::HeartbeatConfig;
 use crate::{
     AutoDetectMeasurement, MouseEvent, ServerActiveStageOutput, ServerSessionError, ServerSessionErrorExt as _,
-    ServerSessionResult, ServerSessionResultExt as _,
+    ServerSessionResult, ServerSessionResultExt as _, UdpChannelFilter,
 };
+
+/// The priority class of a tunnel message whose channel is unknown: a DVC's default
+/// (`DvcProcessor::priority`).
+const DEFAULT_TUNNEL_PRIORITY: u8 = 1;
 
 /// Tunnel payloads held while a Soft-Sync response is pending; beyond this the
 /// client is sending far more than the handful of messages the race allows.
@@ -76,6 +81,8 @@ pub(crate) struct Processor {
     /// response over TCP, so its first tunnel data can overtake it; this holds
     /// that data until the response is in instead of dropping it.
     early_tunnel_payloads: VecDeque<Vec<u8>>,
+    /// The dynamic channels besides EGFX that move onto the sideband transport (all without one).
+    udp_channel_filter: Option<UdpChannelFilter>,
     /// Whether the client asked the server to stop sending display updates
     /// (`SuppressOutput { desktop_rect: None }`).
     display_suppressed: bool,
@@ -120,8 +127,13 @@ impl Processor {
             udp_available: false,
             egfx_on_udp: false,
             early_tunnel_payloads: VecDeque::new(),
+            udp_channel_filter: None,
             display_suppressed: false,
         }
+    }
+
+    pub(crate) fn set_udp_channel_filter(&mut self, filter: Option<UdpChannelFilter>) {
+        self.udp_channel_filter = filter;
     }
 
     /// Applies the multitransport results of a reactivation.
@@ -510,6 +522,7 @@ impl Processor {
         // (`udp_available`) establishes on its own.
         let mut newly_on_udp = None;
         let user_channel_id = self.user_channel_id;
+        let filter = self.udp_channel_filter.clone();
         if self.udp_migration_allowed
             && self.udp_available
             && let Some(drdynvc) = self.get_svc_processor_mut::<DrdynvcServer>()
@@ -520,20 +533,34 @@ impl Processor {
             };
 
             // First time EGFX has data to send after the tunnel exists: ask
-            // to migrate it. "Already requested" (a previous batch already
-            // asked) and "channel not open" (raced with the client closing
-            // it) are both expected steady-state outcomes here, not errors.
-            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
-                Ok(request) => {
-                    let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, user_channel_id)
-                        .map_err(ServerSessionError::encode)?;
-                    outputs.push(ServerActiveStageOutput::ResponseFrame(data));
-                    debug!(
-                        egfx_dvc_id,
-                        "Soft-Sync request issued, asking to move EGFX to reliable UDP"
-                    );
+            // to migrate it, with the other channels open by then that the
+            // application lets go. There is one request per connection
+            // (`request_reliable_udp`): a channel opened later is created on
+            // the tunnel by the application's side, or stays on TCP.
+            if !drdynvc.soft_sync_requested() {
+                let filter = filter.as_deref();
+                let mut moved: Vec<(u32, String)> = drdynvc
+                    .opened_channels()
+                    .filter(|(id, name)| *id == egfx_dvc_id || filter.is_none_or(|f| f(name)))
+                    .map(|(id, name)| (id, String::from(name)))
+                    .collect();
+                if !moved.iter().any(|(id, _)| *id == egfx_dvc_id) {
+                    moved.push((egfx_dvc_id, String::from("EGFX")));
                 }
-                Err(error) => trace!(%error, "No Soft-Sync request sent"),
+                match drdynvc.request_reliable_udp(moved.iter().map(|(id, _)| *id).collect()) {
+                    Ok(request) => {
+                        let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, user_channel_id)
+                            .map_err(ServerSessionError::encode)?;
+                        outputs.push(ServerActiveStageOutput::ResponseFrame(data));
+                        debug!(
+                            egfx_dvc_id,
+                            channels = ?moved,
+                            "Soft-Sync request issued, asking to move the dynamic channels to reliable UDP"
+                        );
+                    }
+                    // "channel not open": raced with the client closing it
+                    Err(error) => warn!(%error, "No Soft-Sync request sent"),
+                }
             }
 
             // From the request on, not from the client's response: The request
@@ -555,7 +582,15 @@ impl Processor {
         }
 
         if udp_route {
-            outputs.extend(self.encode_egfx_over_udp(messages, now)?);
+            // the graphics' class, for the measurement's Start and Stop too: they bracket the
+            // graphics, in the same queue
+            let priority = egfx_channel_id
+                .and_then(|id| {
+                    self.get_svc_processor::<DrdynvcServer>()
+                        .map(|d| d.channel_priority(id))
+                })
+                .unwrap_or(DEFAULT_TUNNEL_PRIORITY);
+            outputs.extend(self.encode_egfx_over_udp(messages, priority, now)?);
         } else {
             outputs.extend(self.encode_egfx_over_tcp(drdynvc_channel_id, messages, now)?);
         }
@@ -577,6 +612,7 @@ impl Processor {
     pub(crate) fn encode_egfx_over_udp(
         &mut self,
         messages: Vec<SvcMessage>,
+        priority: u8,
         now: MonotonicInstant,
     ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         let payloads = messages
@@ -597,11 +633,13 @@ impl Processor {
             outputs.push(ServerActiveStageOutput::TunnelData {
                 sub_headers: vec![autodetect::request_sub_header(&start)?],
                 data: Vec::new(),
+                priority,
             });
         }
         outputs.extend(payloads.into_iter().map(|data| ServerActiveStageOutput::TunnelData {
             sub_headers: Vec::new(),
             data,
+            priority,
         }));
         if bracketed
             && let Some(stop) = self
@@ -612,6 +650,7 @@ impl Processor {
             outputs.push(ServerActiveStageOutput::TunnelData {
                 sub_headers: vec![autodetect::request_sub_header(&stop)?],
                 data: Vec::new(),
+                priority,
             });
         }
         Ok(outputs)
@@ -695,15 +734,17 @@ impl Processor {
             if self.udp_available {
                 let payload = message.encode_unframed_pdu().map_err(ServerSessionError::encode)?;
                 let tunneled = match decode::<DrdynvcServerPdu>(&payload) {
-                    Ok(DrdynvcServerPdu::Data(data)) => self.get_svc_processor::<DrdynvcServer>().is_some_and(|d| {
-                        d.tunnel_for_outgoing_channel(data.channel_id()) == Some(SoftSyncTunnelType::RELIABLE_UDP)
+                    Ok(DrdynvcServerPdu::Data(data)) => self.get_svc_processor::<DrdynvcServer>().and_then(|d| {
+                        (d.tunnel_for_outgoing_channel(data.channel_id()) == Some(SoftSyncTunnelType::RELIABLE_UDP))
+                            .then(|| d.channel_priority(data.channel_id()))
                     }),
-                    _ => false,
+                    _ => None,
                 };
-                if tunneled {
+                if let Some(priority) = tunneled {
                     outputs.push(ServerActiveStageOutput::TunnelData {
                         sub_headers: Vec::new(),
                         data: payload,
+                        priority,
                     });
                     continue;
                 }

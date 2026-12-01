@@ -67,6 +67,9 @@ pub use rdpei::{
     TouchEventPdu, TouchFrame,
 };
 pub use server::CredsspRelayFactory;
+/// Accepts, by name, a dynamic channel to move onto the UDP transport; see
+/// [`RdpServer::set_udp_channel_filter`].
+pub use ironrdp_server_session::UdpChannelFilter;
 #[cfg(feature = "__test")]
 pub use server::audio_redirection_wanted;
 #[cfg(feature = "__test")]

@@ -170,6 +170,8 @@ pub struct DrdynvcServer {
     soft_sync_state: SoftSyncState,
     outgoing_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
     incoming_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
+    /// The tunnels the client's Soft-Sync Response says it reads and writes on.
+    accepted_tunnels: BTreeSet<SoftSyncTunnelType>,
     /// The message limit of a channel whose processor sets none.
     max_message_size: Option<usize>,
 }
@@ -200,6 +202,7 @@ impl DrdynvcServer {
             soft_sync_state: SoftSyncState::Idle,
             outgoing_tunnel_channels: BTreeMap::new(),
             incoming_tunnel_channels: BTreeMap::new(),
+            accepted_tunnels: BTreeSet::new(),
             max_message_size: None,
         }
     }
@@ -229,6 +232,14 @@ impl DrdynvcServer {
         self.dynamic_channels
             .get(channel_id)
             .is_some_and(|c| c.state == ChannelState::Opened)
+    }
+
+    /// The channels that completed their creation handshake: their ID and name.
+    pub fn opened_channels(&self) -> impl Iterator<Item = (u32, &str)> {
+        (&self.dynamic_channels)
+            .into_iter()
+            .filter(|(_, c)| c.state == ChannelState::Opened)
+            .map(|(id, c)| (*id, c.processor.channel_name()))
     }
 
     /// Returns whether the client has answered DRDYNVC capability negotiation.
@@ -345,6 +356,40 @@ impl DrdynvcServer {
             .map_err(E::from)
     }
 
+    /// The tunnel a channel created now can live on: one the client accepted in its Soft-Sync
+    /// Response, so it reads and writes DVC traffic there.
+    pub fn tunnel_for_new_channels(&self) -> Option<SoftSyncTunnelType> {
+        self.accepted_tunnels
+            .contains(&SoftSyncTunnelType::RELIABLE_UDP)
+            .then_some(SoftSyncTunnelType::RELIABLE_UDP)
+    }
+
+    /// Like [`Self::create_channel_boxed_with`], for a channel that lives on `tunnel`: its Create
+    /// Request, to send on the tunnel, makes the client answer there and keep the channel there.
+    ///
+    /// A Soft-Sync happens once per connection ([MS-RDPEDYC] 3.1.5.3), so channels opened after
+    /// it would otherwise stay on TCP. A DVC client binds a channel to the transport its Create
+    /// Request came on (mstscax's `CDynVCPlugin::OnCreatePacket` gives the new channel that
+    /// transport and answers on it); only a Soft-Sync moves it.
+    ///
+    /// Fails unless the client accepted `tunnel` in its Soft-Sync Response
+    /// ([`Self::tunnel_for_new_channels`]).
+    pub fn create_channel_boxed_with_on_tunnel(
+        &mut self,
+        build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send>,
+        tunnel: SoftSyncTunnelType,
+    ) -> PduResult<(u32, SvcMessage)> {
+        self.ensure_ready()?;
+        if !self.accepted_tunnels.contains(&tunnel) {
+            return Err(pdu_other_err!("the client did not switch to this tunnel"));
+        }
+        let channel_id = self.dynamic_channels.reserve_channel();
+        let request = self.create_channel_with_id(build(channel_id), channel_id)?;
+        self.outgoing_tunnel_channels.insert(channel_id, tunnel);
+        self.incoming_tunnel_channels.insert(channel_id, tunnel);
+        Ok((channel_id, request))
+    }
+
     fn create_channel_with_id(
         &mut self,
         channel: Box<dyn DvcServerProcessor>,
@@ -436,6 +481,19 @@ impl DrdynvcServer {
         self.outgoing_tunnel_channels.get(&channel_id).copied()
     }
 
+    /// The priority class of the channel's messages ([`crate::DvcProcessor::priority`]); the
+    /// default class for a channel unknown (closed meanwhile).
+    pub fn channel_priority(&self, channel_id: u32) -> u8 {
+        self.dynamic_channels
+            .get(channel_id)
+            .map_or(1, |channel| channel.processor.priority())
+    }
+
+    /// Returns whether the connection's Soft-Sync request was sent (there is one per connection).
+    pub const fn soft_sync_requested(&self) -> bool {
+        !matches!(self.soft_sync_state, SoftSyncState::Idle)
+    }
+
     /// Returns whether a Soft-Sync request was sent and its response has not
     /// arrived yet, the window in which the server must not read tunnel data
     /// (MS-RDPEDYC 3.3.5.3.2).
@@ -463,15 +521,72 @@ impl DrdynvcServer {
     /// Processes raw DRDYNVC data received through an established multitransport tunnel.
     pub fn process_tunnel(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
         let pdu = decode_dvc_message(payload).map_err(|e| decode_err!(e))?;
-        let DrdynvcClientPdu::Data(data) = pdu else {
-            return Err(pdu_other_err!("only DVC data is permitted on a multitransport tunnel"));
+        // A channel created on the tunnel is answered and closed there too
+        // (`create_channel_boxed_with_on_tunnel`).
+        let channel_id = match &pdu {
+            DrdynvcClientPdu::Data(data) => data.channel_id(),
+            DrdynvcClientPdu::Create(create_resp) => create_resp.channel_id(),
+            DrdynvcClientPdu::Close(close) => close.channel_id(),
+            _ => return Err(pdu_other_err!("only DVC channel PDUs are permitted on a multitransport tunnel")),
         };
-        if !self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
-            return Err(pdu_other_err!(
-                "received tunneled data for a channel not selected by Soft-Sync"
-            ));
+        if !self.incoming_tunnel_channels.contains_key(&channel_id) && !self.dynamic_channels.is_retired(channel_id) {
+            return Err(pdu_other_err!("received tunneled PDU for a channel not on the tunnel"));
         }
-        self.process_data(data)
+        match pdu {
+            DrdynvcClientPdu::Data(data) => self.process_data(data),
+            DrdynvcClientPdu::Create(create_resp) => self.process_create_response(create_resp),
+            DrdynvcClientPdu::Close(close) => {
+                self.process_close(close);
+                Ok(Vec::new())
+            }
+            _ => unreachable!("filtered above"),
+        }
+    }
+
+    fn process_create_response(&mut self, create_resp: crate::pdu::CreateResponsePdu) -> PduResult<Vec<SvcMessage>> {
+        debug!("Got DVC Create Response PDU: {create_resp:?}");
+        let id = create_resp.channel_id();
+        if self.dynamic_channels.is_retired(id) {
+            trace!(
+                channel_id = id,
+                "Discarding response to cancelled dynamic channel creation"
+            );
+            return Ok(Vec::new());
+        }
+        let c = self.channel_by_id(id).map_err(|e| decode_err!(e))?;
+        if c.state != ChannelState::Creation {
+            return Err(pdu_other_err!("invalid channel state"));
+        }
+        if create_resp.creation_status() != CreationStatus::OK {
+            let name = c.processor.channel_name();
+            let status = create_resp.creation_status();
+            // A client answers the Create Request with a failure status when it has
+            // no listener for the channel, so this is how an optional channel is
+            // declined on every connect, not a fault.
+            debug!(channel_id = ?id, %name, ?status, "DVC channel creation declined by client");
+            c.state = ChannelState::CreationFailed(status.into());
+            c.early_data.clear();
+            c.early_data_size = 0;
+            c.processor.creation_failed(id, status);
+            return Ok(Vec::new());
+        }
+        c.state = ChannelState::Opened;
+        let msg = c.processor.start(create_resp.channel_id())?;
+        let early_data = core::mem::take(&mut c.early_data);
+        c.early_data_size = 0;
+        let mut resp = encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?;
+        for data in early_data {
+            resp.extend(self.process_data(data)?);
+        }
+        Ok(resp)
+    }
+
+    fn process_close(&mut self, close: ClosePdu) {
+        debug!("Got DVC Close PDU: {close:?}");
+        let channel_id = close.channel_id();
+        self.remove_by_channel_id(channel_id);
+        self.outgoing_tunnel_channels.remove(&channel_id);
+        self.incoming_tunnel_channels.remove(&channel_id);
     }
 
     fn close_for_message_limit(&mut self, channel_id: u32, size: usize) -> Vec<SvcMessage> {
@@ -484,6 +599,7 @@ impl DrdynvcServer {
 
     fn process_data(&mut self, data: crate::pdu::DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
+        trace!(channel_id, kind = ?core::mem::discriminant(&data), "DVC data received");
         // Data already sent by the peer can arrive after a server-initiated close.
         if self.dynamic_channels.is_retired(channel_id) {
             trace!(channel_id, "Discarding data for a closed dynamic channel");
@@ -562,6 +678,7 @@ impl DrdynvcServer {
             "Soft-Sync response received"
         );
         self.incoming_tunnel_channels = accepted_channels;
+        self.accepted_tunnels = response.tunnels_to_switch().iter().copied().collect();
         *response_received = true;
         Ok(())
     }
@@ -626,47 +743,8 @@ impl SvcProcessor for DrdynvcServer {
                     resp.push(as_svc_msg_with_flag(req)?);
                 }
             }
-            DrdynvcClientPdu::Create(create_resp) => {
-                debug!("Got DVC Create Response PDU: {create_resp:?}");
-                let id = create_resp.channel_id();
-                if self.dynamic_channels.is_retired(id) {
-                    trace!(
-                        channel_id = id,
-                        "Discarding response to cancelled dynamic channel creation"
-                    );
-                    return Ok(resp);
-                }
-                let c = self.channel_by_id(id).map_err(|e| decode_err!(e))?;
-                if c.state != ChannelState::Creation {
-                    return Err(pdu_other_err!("invalid channel state"));
-                }
-                if create_resp.creation_status() != CreationStatus::OK {
-                    let name = c.processor.channel_name();
-                    let status = create_resp.creation_status();
-                    // A client answers the Create Request with a failure status when it has
-                    // no listener for the channel, so this is how an optional channel is
-                    // declined on every connect, not a fault.
-                    debug!(channel_id = ?id, %name, ?status, "DVC channel creation declined by client");
-                    c.state = ChannelState::CreationFailed(status.into());
-                    c.early_data.clear();
-                    c.early_data_size = 0;
-                    c.processor.creation_failed(id, status);
-                    return Ok(resp);
-                }
-                c.state = ChannelState::Opened;
-                let msg = c.processor.start(create_resp.channel_id())?;
-                let early_data = core::mem::take(&mut c.early_data);
-                c.early_data_size = 0;
-                resp.extend(encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
-                for data in early_data {
-                    resp.extend(self.process_data(data)?);
-                }
-            }
-            DrdynvcClientPdu::Close(close) => {
-                debug!("Got DVC Close PDU: {close:?}");
-                let channel_id = close.channel_id();
-                self.remove_by_channel_id(channel_id);
-            }
+            DrdynvcClientPdu::Create(create_resp) => resp.extend(self.process_create_response(create_resp)?),
+            DrdynvcClientPdu::Close(close) => self.process_close(close),
             DrdynvcClientPdu::Data(data) => {
                 if self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
                     return Err(pdu_other_err!("received TCP data for a channel selected by Soft-Sync"));
@@ -745,6 +823,63 @@ mod tests {
 
         server.close_channel(channel_id).unwrap();
         assert!(server.request_reliable_udp(alloc::vec![channel_id]).is_err());
+    }
+
+    #[test]
+    fn a_channel_created_after_the_soft_sync_lives_on_the_tunnel() {
+        let mut server = DrdynvcServer::new();
+        server.ready = true;
+        let first = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);
+        let build = || -> Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> { Box::new(|_| Box::new(TestDvc)) };
+
+        // no Soft-Sync yet: no tunnel to create it on
+        assert_eq!(server.tunnel_for_new_channels(), None);
+        assert!(server
+            .create_channel_boxed_with_on_tunnel(build(), SoftSyncTunnelType::RELIABLE_UDP)
+            .is_err());
+
+        server.request_reliable_udp(alloc::vec![first]).unwrap();
+        server
+            .process_soft_sync_response(crate::pdu::SoftSyncResponsePdu::new(alloc::vec![
+                SoftSyncTunnelType::RELIABLE_UDP,
+            ]))
+            .unwrap();
+        assert_eq!(server.tunnel_for_new_channels(), Some(SoftSyncTunnelType::RELIABLE_UDP));
+
+        let (channel_id, request) = server
+            .create_channel_boxed_with_on_tunnel(build(), SoftSyncTunnelType::RELIABLE_UDP)
+            .unwrap();
+        assert!(matches!(
+            ironrdp_core::decode::<DrdynvcServerPdu>(&request.encode_unframed_pdu().unwrap()),
+            Ok(DrdynvcServerPdu::Create(_))
+        ));
+        assert_eq!(
+            server.tunnel_for_outgoing_channel(channel_id),
+            Some(SoftSyncTunnelType::RELIABLE_UDP)
+        );
+
+        // the client answers on the tunnel
+        let response = ironrdp_core::encode_vec(&DrdynvcClientPdu::Create(crate::pdu::CreateResponsePdu::new(
+            channel_id,
+            CreationStatus::OK,
+        )))
+        .unwrap();
+        server.process_tunnel(&response).unwrap();
+        assert!(server.is_channel_opened(channel_id));
+
+        let data = ironrdp_core::encode_vec(&DrdynvcClientPdu::Data(crate::pdu::DrdynvcDataPdu::Data(
+            crate::pdu::DataPdu::new(channel_id, Vec::new()),
+        )))
+        .unwrap();
+        assert!(server.process_tunnel(&data).is_ok());
+        assert!(server.process(&data).is_err(), "its data comes on the tunnel, not TCP");
+
+        // and closes it there
+        let close = ironrdp_core::encode_vec(&DrdynvcClientPdu::Close(ClosePdu::new(channel_id))).unwrap();
+        server.process_tunnel(&close).unwrap();
+        assert!(!server.is_channel_opened(channel_id));
+        assert_eq!(server.tunnel_for_outgoing_channel(channel_id), None);
+        assert!(server.process_tunnel(&data).is_ok(), "late data of the closed channel is discarded");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use ironrdp_rdpemt::TunnelSubHeader;
 use ironrdp_svc::{StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
 use crate::heartbeat::HeartbeatConfig;
-use crate::{KeyboardEvent, MouseEvent, ServerSessionResult, autodetect, fast_path, x224};
+use crate::{KeyboardEvent, MouseEvent, ServerSessionResult, UdpChannelFilter, autodetect, fast_path, x224};
 
 /// Protocol state of one RDP server connection once its connection sequence has completed.
 pub struct ServerActiveStage {
@@ -169,6 +169,17 @@ impl ServerActiveStage {
     }
 
     /// Whether the client advertised `SUPPORT_HEART_BEAT_PDU` in its GCC Client Core Data.
+    /// Chooses the dynamic channels moved onto the UDP transport, by name.
+    ///
+    /// Once the client confirmed a multitransport tunnel, one Soft-Sync Request moves the dynamic
+    /// channels open at that point ([MS-RDPEDYC] 3.3.5.3.1): EGFX always, and the others `filter`
+    /// accepts (all of them without a filter, as Windows does).
+    ///
+    /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+    pub fn set_udp_channel_filter(&mut self, filter: Option<UdpChannelFilter>) {
+        self.x224_processor.set_udp_channel_filter(filter);
+    }
+
     pub fn client_supports_heartbeat(&self) -> bool {
         self.x224_processor.client_supports_heartbeat()
     }
@@ -321,6 +332,12 @@ pub enum ServerActiveStageOutput {
     TunnelData {
         sub_headers: Vec<TunnelSubHeader>,
         data: Vec<u8>,
+        /// The priority class of the message, its channel's ([MS-RDPEDYC] 2.2.2.1, 0 first; see
+        /// `DvcProcessor::priority`): a sender holding messages for the link sends a higher class
+        /// first, a channel's own keeping their order.
+        ///
+        /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
+        priority: u8,
     },
     /// The client could not establish the sideband transport, and will not attempt to create one.
     ///

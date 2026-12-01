@@ -299,6 +299,7 @@ async fn full_stack_sub_headers() {
             data: vec![0x07, 0x00, 0x14, 0x00],
         }],
         data: Vec::new(),
+        priority: TunnelMessage::DEFAULT_PRIORITY,
     };
     let graphics = TunnelMessage {
         sub_headers: vec![TunnelSubHeader {
@@ -306,6 +307,7 @@ async fn full_stack_sub_headers() {
             data: vec![0x08],
         }],
         data: vec![0x01, 0x02, 0x03],
+        priority: TunnelMessage::DEFAULT_PRIORITY,
     };
     server
         .send_message(start.clone())

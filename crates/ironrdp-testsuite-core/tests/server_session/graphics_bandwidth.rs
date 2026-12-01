@@ -64,14 +64,14 @@ fn a_measured_udp_graphics_batch_is_bracketed_by_bare_tunnel_pdus() {
         .expect("encode the batch");
 
     let bare = |output: &ServerActiveStageOutput| match output {
-        ServerActiveStageOutput::TunnelData { sub_headers, data } if data.is_empty() => match sub_headers.as_slice() {
+        ServerActiveStageOutput::TunnelData { sub_headers, data, .. } if data.is_empty() => match sub_headers.as_slice() {
             [sub_header] => Some(sub_header.clone()),
             _ => None,
         },
         _ => None,
     };
     let payload = |output: &ServerActiveStageOutput| match output {
-        ServerActiveStageOutput::TunnelData { sub_headers, data } if sub_headers.is_empty() => Some(data.clone()),
+        ServerActiveStageOutput::TunnelData { sub_headers, data, .. } if sub_headers.is_empty() => Some(data.clone()),
         _ => None,
     };
     // RDP_BW_START and RDP_BW_STOP as SubHeaderData: sequenceNumber, then requestType 0x0014 and
