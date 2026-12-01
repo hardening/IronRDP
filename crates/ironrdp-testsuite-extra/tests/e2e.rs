@@ -168,7 +168,7 @@ async fn server_handle_set_credentials_applies_to_the_next_connection() {
         .expect("credential updates and shutdown must finish");
 }
 
-// oracle: the acceptor's Server Core Data announces RdpVersion::V5_PLUS (ironrdp-acceptor connection.rs)
+// oracle: the acceptor's Server Core Data announces RdpVersion::V10_7 (ironrdp-acceptor connection.rs)
 // oracle: mutant dropping the server RDP version between the Basic Settings Exchange and ConnectionResult
 #[tokio::test]
 async fn connection_result_reports_the_rdp_version_the_server_announced() {
@@ -184,7 +184,7 @@ async fn connection_result_reports_the_rdp_version_the_server_announced() {
         })
         .await;
 
-        assert_eq!(connection_result.server_rdp_version, gcc::RdpVersion::V5_PLUS);
+        assert_eq!(connection_result.server_rdp_version, gcc::RdpVersion::V10_7);
 
         handle.quit("disconnect the client").unwrap();
         while client.read_pdu().await.is_ok() {}
