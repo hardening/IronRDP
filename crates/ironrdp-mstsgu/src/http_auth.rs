@@ -215,12 +215,12 @@ impl GatewayHttpAuth {
         let client_computer_name = client_computer_name();
 
         // Start as NTLM; Negotiate upgrades to Kerberos when a KDC is discoverable.
-        let config = NegotiateConfig {
-            protocol_config: Box::new(NtlmConfig::new(client_computer_name.clone())),
+        let config = NegotiateConfig::new(
+            Box::new(NtlmConfig::new(client_computer_name.clone())),
             // Prefer Kerberos when available; keep NTLM fallback; skip PKU2U for gateway HTTP.
-            package_list: Some("kerberos,ntlm".to_owned()),
+            Some("kerberos,ntlm".to_owned()),
             client_computer_name,
-        };
+        );
 
         let mut negotiate = Negotiate::new_client(config).map_err(|e| Error::custom("create negotiate package", e))?;
         let credentials_handle = negotiate
@@ -295,14 +295,16 @@ impl GatewayHttpAuth {
             pin: Secret::new(smart_card.pin.as_bytes().to_vec()),
             private_key,
             scard_type,
+            // the KDC's certificate is checked against the system's trust store
+            ca_cert: None,
         }));
         let client_computer_name = client_computer_name();
         let kdc_url = std::env::var("SSPI_KDC_URL").unwrap_or_default();
-        let config = NegotiateConfig {
-            protocol_config: Box::new(KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name.clone())),
-            package_list: Some("kerberos".to_owned()),
+        let config = NegotiateConfig::new(
+            Box::new(KerberosConfig::new_with_kdc_url(&kdc_url, client_computer_name.clone())),
+            Some("kerberos".to_owned()),
             client_computer_name,
-        };
+        );
 
         let mut negotiate =
             Negotiate::new_client(config).map_err(|error| Error::custom("create negotiate package", error))?;
