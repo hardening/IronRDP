@@ -207,3 +207,9 @@ opt-level = 3
 
 [profile.test.package.rand_chacha]
 opt-level = 3
+
+# The sspi of recuit (branch recuit of hardening/sspi-rs: upstream's master plus the server side
+# recuit needs, Kerberos user to user with a shared service TGT, the PAC, raw NLA tokens...), the
+# same alone and inside recuit, whose own patch gives it to the whole dependency graph.
+[patch.crates-io]
+sspi = { git = "https://github.com/hardening/sspi-rs", branch = "recuit" }
