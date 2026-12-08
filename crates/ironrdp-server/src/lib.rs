@@ -48,8 +48,8 @@ pub use handler::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler}
 #[cfg(feature = "helper")]
 pub use helper::TlsIdentityCtx;
 pub use ironrdp_acceptor::{
-    Acceptor, ConnectorError, ConnectorErrorExt, ConnectorResult, CredentialOrigin, CredsspAuthIdentity, CredsspBackend,
-    CredsspRelay, CredsspRelayReply, NStatusCode, ReceivedCredentials, RemoteAppCapabilities,
+    Acceptor, ConnectorError, ConnectorErrorExt, ConnectorResult, CredentialOrigin, CredsspAuthIdentity,
+    CredsspBackend, CredsspRelay, CredsspRelayReply, NStatusCode, ReceivedCredentials, RemoteAppCapabilities,
 };
 pub use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
@@ -57,6 +57,9 @@ pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 pub use ironrdp_rdpeusb::io::{CompletionData, DeviceText, InternalIoControlPacket};
 #[cfg(feature = "__test")]
 pub use ironrdp_server_session::MAX_FASTPATH_UPDATE_SIZE;
+/// Accepts, by name, a dynamic channel to move onto the UDP transport; see
+/// [`RdpServer::set_udp_channel_filter`].
+pub use ironrdp_server_session::UdpChannelFilter;
 pub use multitransport::{UdpFlow, UdpFlowSource};
 pub use rdpdr::{NoopRdpdrServerBackend, RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage};
 pub use rdpeai::{NoopRdpeaiServerBackend, RdpeaiServerBackend, RdpeaiServerFactory, RdpeaiServerMessage};
@@ -67,20 +70,18 @@ pub use rdpei::{
     TouchEventPdu, TouchFrame,
 };
 pub use server::CredsspRelayFactory;
-/// Accepts, by name, a dynamic channel to move onto the UDP transport; see
-/// [`RdpServer::set_udp_channel_filter`].
-pub use ironrdp_server_session::UdpChannelFilter;
 #[cfg(feature = "__test")]
 pub use server::audio_redirection_wanted;
 #[cfg(feature = "__test")]
 pub use server::captured_credssp_identity;
 pub use server::{
-    AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBindInfo, ConnectionBinder, ConnectionHandler,
-    ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision, CredentialValidationError,
-    CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator,
-    IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer, RdpServerHandle,
-    RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle, SessionOutcome,
-    StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus, pick_remotefx_entropy_coder,
+    AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBindInfo, ConnectionBinder,
+    ConnectionHandler, ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision,
+    CredentialValidationError, CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle,
+    ExactMatchCredentialValidator, IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer,
+    RdpServerHandle, RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle,
+    SessionOutcome, StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus,
+    pick_remotefx_entropy_coder,
 };
 #[cfg(feature = "__test")]
 pub use server::{

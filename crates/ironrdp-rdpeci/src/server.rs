@@ -74,7 +74,11 @@ impl DvcProcessor for CoreInputServer {
                     }))]);
                 }
                 // No version in common: no response, the client keeps its input on fast-path.
-                warn!(?min, ?max, "Core input versions not supported, input stays on fast-path");
+                warn!(
+                    ?min,
+                    ?max,
+                    "Core input versions not supported, input stays on fast-path"
+                );
             }
             CoreInputPdu::Input(input) if self.ready => self.events.extend(input.into_events()),
             CoreInputPdu::Input(_) => warn!("Ignoring core input received before the init request"),

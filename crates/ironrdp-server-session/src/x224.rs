@@ -10,7 +10,6 @@ use ironrdp_core::{MonotonicInstant, decode};
 use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{DrdynvcServerPdu, SoftSyncTunnelType};
-use ironrdp_rdpeci::CoreInputServer;
 use ironrdp_pdu::gcc::{ChannelName, ClientEarlyCapabilityFlags};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::input::InputEventPdu;
@@ -20,6 +19,7 @@ use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu, ShareDataP
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ServerSetErrorInfoPdu};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::x224::X224;
+use ironrdp_rdpeci::CoreInputServer;
 use ironrdp_svc::{
     StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
 };
