@@ -172,7 +172,10 @@ impl ServerActiveStage {
     /// Encodes DRDYNVC messages of the server's own (a dynamic channel's data): each Data PDU of
     /// a channel moved onto the UDP tunnel goes there ([`ServerActiveStageOutput::TunnelData`]),
     /// the rest over TCP ([`ServerActiveStageOutput::ResponseFrame`]).
-    pub fn encode_dvc_messages(&mut self, messages: Vec<SvcMessage>) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+    pub fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         self.x224_processor.encode_dvc_messages(messages)
     }
 

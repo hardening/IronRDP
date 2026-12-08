@@ -527,7 +527,11 @@ impl DrdynvcServer {
             DrdynvcClientPdu::Data(data) => data.channel_id(),
             DrdynvcClientPdu::Create(create_resp) => create_resp.channel_id(),
             DrdynvcClientPdu::Close(close) => close.channel_id(),
-            _ => return Err(pdu_other_err!("only DVC channel PDUs are permitted on a multitransport tunnel")),
+            _ => {
+                return Err(pdu_other_err!(
+                    "only DVC channel PDUs are permitted on a multitransport tunnel"
+                ));
+            }
         };
         if !self.incoming_tunnel_channels.contains_key(&channel_id) && !self.dynamic_channels.is_retired(channel_id) {
             return Err(pdu_other_err!("received tunneled PDU for a channel not on the tunnel"));
@@ -830,13 +834,16 @@ mod tests {
         let mut server = DrdynvcServer::new();
         server.ready = true;
         let first = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);
-        let build = || -> Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> { Box::new(|_| Box::new(TestDvc)) };
+        let build =
+            || -> Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> { Box::new(|_| Box::new(TestDvc)) };
 
         // no Soft-Sync yet: no tunnel to create it on
         assert_eq!(server.tunnel_for_new_channels(), None);
-        assert!(server
-            .create_channel_boxed_with_on_tunnel(build(), SoftSyncTunnelType::RELIABLE_UDP)
-            .is_err());
+        assert!(
+            server
+                .create_channel_boxed_with_on_tunnel(build(), SoftSyncTunnelType::RELIABLE_UDP)
+                .is_err()
+        );
 
         server.request_reliable_udp(alloc::vec![first]).unwrap();
         server
@@ -879,7 +886,10 @@ mod tests {
         server.process_tunnel(&close).unwrap();
         assert!(!server.is_channel_opened(channel_id));
         assert_eq!(server.tunnel_for_outgoing_channel(channel_id), None);
-        assert!(server.process_tunnel(&data).is_ok(), "late data of the closed channel is discarded");
+        assert!(
+            server.process_tunnel(&data).is_ok(),
+            "late data of the closed channel is discarded"
+        );
     }
 
     #[test]

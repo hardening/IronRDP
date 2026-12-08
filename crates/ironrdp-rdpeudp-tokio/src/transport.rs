@@ -1123,8 +1123,9 @@ where
 /// Whether the write pump may write more into TLS: what is unsent below it is under the low-water
 /// mark, or the stream is closed or failed (the write then fails and says so).
 fn link_has_room(link: &Mutex<SharedIo>) -> bool {
-    link.lock()
-        .map_or(true, |shared| shared.closed || shared.error.is_some() || shared.unsent() < crate::stream::SEND_LOW_WATER)
+    link.lock().map_or(true, |shared| {
+        shared.closed || shared.error.is_some() || shared.unsent() < crate::stream::SEND_LOW_WATER
+    })
 }
 
 /// Ready once [`link_has_room`]: the driver wakes it when the backlog it publishes drops.
@@ -1412,8 +1413,8 @@ mod tests {
         };
         let (tx, mut rx) = mpsc::channel(4);
         tx.send(TunnelMessage::new(vec![sub_header.clone()], vec![0xaa, 0xbb]))
-        .await
-        .expect("queue message");
+            .await
+            .expect("queue message");
         drop(tx);
 
         let (mut writer, mut reader) = tokio::io::duplex(1024);
@@ -1472,16 +1473,24 @@ mod tests {
         let pump_link = Arc::clone(&link);
         let pump = tokio::spawn(async move { write_pump(&mut writer, &mut rx, Some(pump_link)).await });
 
-        tx.send(TunnelMessage::from(vec![1]).with_priority(1)).await.expect("queue");
-        tx.send(TunnelMessage::from(vec![2]).with_priority(1)).await.expect("queue");
+        tx.send(TunnelMessage::from(vec![1]).with_priority(1))
+            .await
+            .expect("queue");
+        tx.send(TunnelMessage::from(vec![2]).with_priority(1))
+            .await
+            .expect("queue");
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut byte = [0u8; 1];
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), reader.read(&mut byte)).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), reader.read(&mut byte))
+                .await
+                .is_err(),
             "nothing written while the link is full"
         );
 
-        tx.send(TunnelMessage::from(vec![3]).with_priority(0)).await.expect("queue");
+        tx.send(TunnelMessage::from(vec![3]).with_priority(0))
+            .await
+            .expect("queue");
         tokio::time::sleep(Duration::from_millis(50)).await;
         // the driver publishes a backlog below the mark, and wakes the pump
         let waker = {

@@ -1379,10 +1379,10 @@ impl RdpeudpConnection {
         if v2 && let Some(first_seq) = Self::first_v2_data_seq(wire) {
             debug!(first_seq, "First v2 data packet completes the handshake");
             self.sample_handshake_rtt(now);
-            let window = self
-                .params
-                .as_ref()
-                .map_or_else(|| 1u16 << u16::from(self.config.log_window_size), |p| p.peer_receive_window);
+            let window = self.params.as_ref().map_or_else(
+                || 1u16 << u16::from(self.config.log_window_size),
+                |p| p.peer_receive_window,
+            );
             self.transition_to_established(now, window);
             return self.handle_v2_packet(wire, now);
         }

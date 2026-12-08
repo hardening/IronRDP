@@ -22,7 +22,6 @@ use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_core::{MonotonicInstant, WriteBuf, decode};
-use ironrdp_pdu::fast_path::UpdateCode;
 use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout};
 use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc as dvc;
@@ -32,6 +31,7 @@ use ironrdp_error::ResultExt as _;
 #[cfg(feature = "usb")]
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::fast_path::UpdateCode;
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
@@ -1265,8 +1265,8 @@ fn encode_pointer_over_dvc(
     data: &[u8],
 ) -> ServerResult<Vec<ServerActiveStageOutput>> {
     let pdu = mouse_cursor_pdu(code, data)?;
-    let messages =
-        dvc::encode_dvc_messages(channel_id, vec![Box::new(pdu)], ChannelFlags::empty()).map_err(ServerError::encode)?;
+    let messages = dvc::encode_dvc_messages(channel_id, vec![Box::new(pdu)], ChannelFlags::empty())
+        .map_err(ServerError::encode)?;
     stage
         .encode_dvc_messages(messages)
         .map_err_kind("encode a pointer update", ServerErrorKind::Session)
@@ -3051,7 +3051,9 @@ where
     pending
         .acceptor
         .set_credssp_response_flags(ctx.opts.credssp_response_flags);
-    pending.acceptor.set_auto_reconnect_external(ctx.auto_reconnect_external);
+    pending
+        .acceptor
+        .set_auto_reconnect_external(ctx.auto_reconnect_external);
 
     // NOTE: deliberately NO channel attachment here. Building the cliprdr /
     // sound / gfx backends means running user-supplied factories for a peer
@@ -4227,7 +4229,9 @@ impl RdpServer {
         pending
             .acceptor
             .set_credssp_response_flags(self.opts.credssp_response_flags);
-        pending.acceptor.set_auto_reconnect_external(self.auto_reconnect_external);
+        pending
+            .acceptor
+            .set_auto_reconnect_external(self.auto_reconnect_external);
         pending
     }
 
@@ -5200,7 +5204,10 @@ impl RdpServer {
                             .as_ref()
                             .filter(|_| tunnel == dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
                         else {
-                            warn!(channel_id, "Dynamic channel moved to a tunnel that is gone, rejecting write");
+                            warn!(
+                                channel_id,
+                                "Dynamic channel moved to a tunnel that is gone, rejecting write"
+                            );
                             continue;
                         };
                         let payloads = batch
@@ -5490,7 +5497,9 @@ impl RdpServer {
                     // The reliable UDP tunnel, for the channels living there: those the
                     // Soft-Sync moved, and those created on it once the client switched
                     let reliable_udp = |tunnel: Option<dvc::pdu::SoftSyncTunnelType>| {
-                        conn.udp_transport.as_ref().filter(|_| tunnel == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP))
+                        conn.udp_transport
+                            .as_ref()
+                            .filter(|_| tunnel == Some(dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP))
                     };
                     let (messages, completion, transport) = match msg {
                         DynamicChannelMessage::Open { processor, reply } => {
@@ -5517,7 +5526,12 @@ impl RdpServer {
                                 Ok(create) => {
                                     let channel_id = reserved.load(Ordering::Relaxed);
                                     let priority = drdynvc.channel_priority(channel_id);
-                                    debug!(channel_id, on_tunnel = transport.is_some(), priority, "Opening dynamic channel");
+                                    debug!(
+                                        channel_id,
+                                        on_tunnel = transport.is_some(),
+                                        priority,
+                                        "Opening dynamic channel"
+                                    );
                                     let _ = reply.send(Ok(channel_id));
                                     (vec![create], None, transport.map(|t| (t, priority)))
                                 }
@@ -6768,7 +6782,9 @@ impl RdpServer {
                         .as_ref()
                         .ok_or_else(|| ServerError::reason("UDP output", "transport unavailable"))?;
                     transport
-                        .send_message(ironrdp_rdpeudp_tokio::TunnelMessage::new(sub_headers, data).with_priority(priority))
+                        .send_message(
+                            ironrdp_rdpeudp_tokio::TunnelMessage::new(sub_headers, data).with_priority(priority),
+                        )
                         .await;
                 }
                 ServerActiveStageOutput::MultitransportFailed => {

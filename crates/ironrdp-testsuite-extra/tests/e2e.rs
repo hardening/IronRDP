@@ -4720,8 +4720,7 @@ async fn egfx_moves_onto_the_udp_tunnel(flow_source: bool) {
         .try_init();
 
     let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
-    let (mut server, udp_addr, _display_tx) =
-        multitransport_server_with(Some(TestGfxFactory { caps_tx }), flow_source);
+    let (mut server, udp_addr, _display_tx) = multitransport_server_with(Some(TestGfxFactory { caps_tx }), flow_source);
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();

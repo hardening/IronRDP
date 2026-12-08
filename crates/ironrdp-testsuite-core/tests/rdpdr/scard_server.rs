@@ -674,7 +674,10 @@ fn rdpdr_server_sends_the_configured_capabilities() {
 fn device_announce_header_exposes_the_device_type() {
     use ironrdp_rdpdr::pdu::efs::{DeviceAnnounceHeader, DeviceType};
 
-    assert_eq!(DeviceAnnounceHeader::new_smartcard(1).device_type(), DeviceType::Smartcard);
+    assert_eq!(
+        DeviceAnnounceHeader::new_smartcard(1).device_type(),
+        DeviceType::Smartcard
+    );
     assert_eq!(
         DeviceAnnounceHeader::new_printer(2, "Lobby".to_owned()).device_type(),
         DeviceType::Print

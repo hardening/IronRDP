@@ -414,9 +414,11 @@ fn a_different_create_request_on_an_established_server_fails() {
         request_id: 7,
         security_cookie,
     };
-    assert!(tunnel
-        .handle_pdu(&ironrdp_core::encode_vec(&request).expect("encode"))
-        .is_err());
+    assert!(
+        tunnel
+            .handle_pdu(&ironrdp_core::encode_vec(&request).expect("encode"))
+            .is_err()
+    );
 }
 
 #[test]
