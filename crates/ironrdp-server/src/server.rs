@@ -48,6 +48,8 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{Action, PduResult, decode_err, mcs, nego, rdp};
 use ironrdp_rdpdr as rdpdr;
 use ironrdp_rdpeai as rdpeai;
+use ironrdp_rdpeci::CoreInputServer;
+use ironrdp_rdpemsc::{MouseCursorPdu, MouseCursorServer};
 use ironrdp_rdpsnd as rdpsnd;
 use ironrdp_svc::{ChannelFlags, StaticChannelId, StaticChannelSet, SvcProcessor, server_encode_svc_messages};
 use ironrdp_tokio::{FramedRead, FramedWrite, TokioFramed, split_tokio_framed, unsplit_tokio_framed};
@@ -1189,6 +1191,55 @@ impl dvc::DvcProcessor for AInputHandler {
 }
 
 impl dvc::DvcServerProcessor for AInputHandler {}
+
+/// What a fast-path input event, or a core input channel's (MS-RDPECI: the same events), gives.
+/// Mouse events only when `core_mouse`: Advanced Input may own the mouse.
+fn fastpath_input_output(event: &FastPathInputEvent, core_mouse: bool) -> Option<ConnectionOutput> {
+    let mouse_output = |event: MouseEvent| core_mouse.then_some(ConnectionOutput::Mouse(event));
+    match *event {
+        FastPathInputEvent::KeyboardEvent(flags, key) => Some(ConnectionOutput::Keyboard((key, flags).into())),
+        FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => Some(ConnectionOutput::Keyboard((key, flags).into())),
+        FastPathInputEvent::SyncEvent(flags) => Some(ConnectionOutput::Keyboard(flags.into())),
+        FastPathInputEvent::MouseEvent(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::QoeEvent(quality) => {
+            warn!(quality, "Received QoE");
+            None
+        }
+    }
+}
+
+/// The mouse cursor channel's pointer update ([MS-RDPEMSC] 2.2.3.3) for a fast-path pointer
+/// update: its update types have the fast-path codes' values, and the payloads are the same,
+/// but for the legacy colour pointer, which is a pointer of 24 bpp.
+///
+/// [MS-RDPEMSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemsc/
+fn mouse_cursor_pdu(code: UpdateCode, data: &[u8]) -> ServerResult<MouseCursorPdu> {
+    let color = code == UpdateCode::ColorPointer;
+    let update_type = if color { UpdateCode::NewPointer } else { code };
+    let mut pdu = Vec::with_capacity(4 + 2 + data.len());
+    pdu.extend_from_slice(&[0x03, update_type.as_u8(), 0, 0]); // PDUTYPE_SC_MOUSEPTR_UPDATE
+    if color {
+        pdu.extend_from_slice(&24u16.to_le_bytes()); // xorBpp
+    }
+    pdu.extend_from_slice(data);
+    decode(&pdu).map_err(ServerError::decode)
+}
+
+/// Whether `update` changes the pointer, which the mouse cursor channel can carry.
+fn is_pointer_update(update: &DisplayUpdate) -> bool {
+    matches!(
+        update,
+        DisplayUpdate::PointerPosition(_)
+            | DisplayUpdate::RGBAPointer(_)
+            | DisplayUpdate::LargePointer(_)
+            | DisplayUpdate::ColorPointer(_)
+            | DisplayUpdate::HidePointer
+            | DisplayUpdate::DefaultPointer
+            | DisplayUpdate::CachedPointer(_)
+    )
+}
 
 /// The Display Control capabilities advertised for a display that honors `monitor_count` monitors.
 fn display_control_capabilities(monitor_count: u32) -> DisplayControlCapabilities {
@@ -2651,10 +2702,22 @@ impl ConnectionState {
 
     /// Takes what the built-in dynamic channels received while processing DRDYNVC data.
     fn take_dvc_events(&mut self) -> Vec<ConnectionOutput> {
+        let core_mouse = !self.advanced_input_owns_mouse();
         let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
             return Vec::new();
         };
         let mut outputs = Vec::new();
+        if let Some(id) = drdynvc.get_channel_id_by_type::<CoreInputServer>()
+            && let Some(mut core_input) = drdynvc.dvc_by_id_mut::<CoreInputServer>(id)
+        {
+            outputs.extend(
+                core_input
+                    .processor_mut()
+                    .take_events()
+                    .iter()
+                    .filter_map(|event| fastpath_input_output(event, core_mouse)),
+            );
+        }
         if let Some(id) = drdynvc.get_channel_id_by_type::<AInputHandler>()
             && let Some(mut ainput) = drdynvc.dvc_by_id_mut::<AInputHandler>(id)
         {
@@ -3274,25 +3337,54 @@ impl ConnectionState {
 
     fn handle_fastpath(&self, input: FastPathInput) -> Vec<ConnectionOutput> {
         let core_mouse = !self.advanced_input_owns_mouse();
-        let mouse_output = |event: MouseEvent| core_mouse.then_some(ConnectionOutput::Mouse(event));
         input
             .input_events()
             .iter()
-            .filter_map(|event| match *event {
-                FastPathInputEvent::KeyboardEvent(flags, key) => Some(ConnectionOutput::Keyboard((key, flags).into())),
-                FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => {
-                    Some(ConnectionOutput::Keyboard((key, flags).into()))
-                }
-                FastPathInputEvent::SyncEvent(flags) => Some(ConnectionOutput::Keyboard(flags.into())),
-                FastPathInputEvent::MouseEvent(mouse) => mouse_output(mouse.into()),
-                FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
-                FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
-                FastPathInputEvent::QoeEvent(quality) => {
-                    warn!(quality, "Received QoE");
-                    None
-                }
-            })
+            .filter_map(|event| fastpath_input_output(event, core_mouse))
             .collect()
+    }
+
+    /// The mouse cursor channel's id, once the client confirmed its capabilities: pointer
+    /// updates then go there instead of fast-path ([MS-RDPEMSC] 3.2.5.2).
+    ///
+    /// [MS-RDPEMSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemsc/
+    fn mouse_cursor_channel(&self) -> Option<u32> {
+        let drdynvc = self
+            .static_channels
+            .get_by_type::<dvc::DrdynvcServer>()
+            .and_then(|svc| svc.channel_processor_downcast_ref::<dvc::DrdynvcServer>())?;
+        let id = drdynvc.get_channel_id_by_type::<MouseCursorServer>()?;
+        drdynvc
+            .dvc_by_id::<MouseCursorServer>(id)
+            .is_some_and(|mouse_cursor| mouse_cursor.processor().is_ready())
+            .then_some(id)
+    }
+
+    /// A pointer update on the mouse cursor channel `channel_id`: the fast-path update the
+    /// encoder made of it ([`UpdateEncoder`] checks it against the client's pointer
+    /// capabilities), with the update type of the same value ([MS-RDPEMSC] 2.2.3.3). The legacy
+    /// colour pointer has no update type of its own: it's a pointer of 24 bpp.
+    ///
+    /// [MS-RDPEMSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemsc/
+    fn encode_pointer_over_dvc(
+        &mut self,
+        context: &PduContext,
+        channel_id: u32,
+        code: UpdateCode,
+        data: Vec<u8>,
+    ) -> ServerResult<Vec<ConnectionOutput>> {
+        let pdu = mouse_cursor_pdu(code, &data)?;
+        let messages = dvc::encode_dvc_messages(channel_id, vec![Box::new(pdu)], ChannelFlags::empty())
+            .map_err(ServerError::encode)?;
+        let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+            return Ok(Vec::new());
+        };
+        self.encode_drdynvc_output(
+            context.user_channel_id,
+            context.udp_available,
+            drdynvc_channel_id,
+            messages,
+        )
     }
 
     fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> ServerResult<Vec<ConnectionOutput>> {
@@ -4427,7 +4519,12 @@ impl RdpServer {
             acceptor.attach_static_channel(RdpdrServer::new(backend));
         }
 
-        let dvc = dvc::DrdynvcServer::new().with_dynamic_channel(AInputHandler::new());
+        // Core input (MS-RDPECI) and the mouse cursor (MS-RDPEMSC): input and pointer updates
+        // on dynamic channels, which a multitransport tunnel can carry over UDP
+        let dvc = dvc::DrdynvcServer::new()
+            .with_dynamic_channel(AInputHandler::new())
+            .with_dynamic_channel(CoreInputServer::new())
+            .with_dynamic_channel(MouseCursorServer::new());
 
         // `monitor_count` is only asked when the channel is offered, since its
         // contract is tied to the channel opening. Both queries share one guard,
@@ -6694,26 +6791,49 @@ impl RdpServer {
                     ConnectionIteration::outputs(outputs)
                 }
                 update = display_updates.next_update(), if queue_idle => {
-                    ConnectionIteration::state(match update {
-                        Ok(Some(update)) => {
-                            let (state, enc) = Self::dispatch_display_update(
-                                update,
-                                &mut writer,
-                                user_channel_id,
+                    let mouse_cursor = match &update {
+                        Ok(Some(update)) if is_pointer_update(update) => conn.mouse_cursor_channel(),
+                        _ => None,
+                    };
+                    if let (Some(channel_id), Ok(Some(_))) = (mouse_cursor, &update) {
+                        // The pointer on the mouse cursor channel, over UDP when the channel moved there
+                        let Ok(Some(update)) = update else { unreachable!("matched above") };
+                        let outputs = if let Some(fragmenter) = encoder.update(update).next().await {
+                            let (code, data) = fragmenter?.into_parts();
+                            let context = PduContext {
                                 io_channel_id,
-                                &mut buffer,
-                                encoder,
-                            )
-                            .await?;
-                            encoder = enc;
-                            state
-                        }
-                        Ok(None) => RunState::Disconnect,
-                        Err(error) => {
-                            warn!(error = format!("{error:#}"), "Next display update failed");
-                            RunState::Continue
-                        }
-                    })
+                                user_channel_id,
+                                message_channel_id,
+                                udp_available: current_udp_transport.is_some(),
+                                now_ms: monotonic_now_ms(),
+                            };
+                            conn.encode_pointer_over_dvc(&context, channel_id, code, data)?
+                        } else {
+                            Vec::new()
+                        };
+                        ConnectionIteration::outputs(outputs)
+                    } else {
+                        ConnectionIteration::state(match update {
+                            Ok(Some(update)) => {
+                                let (state, enc) = Self::dispatch_display_update(
+                                    update,
+                                    &mut writer,
+                                    user_channel_id,
+                                    io_channel_id,
+                                    &mut buffer,
+                                    encoder,
+                                )
+                                .await?;
+                                encoder = enc;
+                                state
+                            }
+                            Ok(None) => RunState::Disconnect,
+                            Err(error) => {
+                                warn!(error = format!("{error:#}"), "Next display update failed");
+                                RunState::Continue
+                            }
+                        })
+                    }
                 }
                 has_events = async {
                     if !self.staged_events.is_empty() {
@@ -9295,6 +9415,77 @@ mod tests {
     use ironrdp_svc::{SvcMessage, SvcServerProcessor};
 
     use super::*;
+
+    mod mouse_cursor {
+        use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute, PointerPositionAttribute};
+        use ironrdp_rdpemsc::{PointerShape, PointerUpdate};
+
+        use super::*;
+
+        fn update(code: UpdateCode, data: &[u8]) -> PointerUpdate {
+            match mouse_cursor_pdu(code, data).expect("a pointer update") {
+                MouseCursorPdu::PointerUpdate(update) => update,
+                other => panic!("expected a pointer update, got {other:?}"),
+            }
+        }
+
+        // oracle: spec MS-RDPEMSC §2.2.3.3
+        #[test]
+        fn the_payloadless_and_small_updates_keep_their_code() {
+            assert_eq!(update(UpdateCode::HiddenPointer, &[]), PointerUpdate::Hidden);
+            assert_eq!(update(UpdateCode::DefaultPointer, &[]), PointerUpdate::Default);
+            let position = encode_vec(&PointerPositionAttribute { x: 10, y: 20 }).unwrap();
+            assert_eq!(
+                update(UpdateCode::PositionPointer, &position),
+                PointerUpdate::Position(Point16 { x: 10, y: 20 })
+            );
+            assert_eq!(
+                update(UpdateCode::CachedPointer, &7u16.to_le_bytes()),
+                PointerUpdate::Cached { cache_index: 7 }
+            );
+        }
+
+        fn color(width: u16, height: u16) -> (Vec<u8>, Vec<u8>) {
+            // scan lines padded to 2 bytes: 24 bpp XOR mask, 1 bpp AND mask
+            let xor = vec![0x11; usize::from((width * 3).next_multiple_of(2) * height)];
+            let and = vec![0xFF; usize::from(width.div_ceil(8).next_multiple_of(2) * height)];
+            (xor, and)
+        }
+
+        // oracle: spec MS-RDPEMSC §2.2.2.5
+        #[test]
+        fn a_new_pointer_keeps_its_attribute() {
+            let (xor, and) = color(2, 2);
+            let attribute = PointerAttribute {
+                xor_bpp: 24,
+                color_pointer: ColorPointerAttribute {
+                    cache_index: 3,
+                    hot_spot: Point16 { x: 1, y: 1 },
+                    width: 2,
+                    height: 2,
+                    xor_mask: &xor,
+                    and_mask: &and,
+                },
+            };
+            let expected = PointerUpdate::Pointer(PointerShape {
+                xor_bpp: 24,
+                cache_index: 3,
+                hot_spot: Point16 { x: 1, y: 1 },
+                width: 2,
+                height: 2,
+                xor_mask: xor.clone(),
+                and_mask: and.clone(),
+            });
+
+            assert_eq!(
+                update(UpdateCode::NewPointer, &encode_vec(&attribute).unwrap()),
+                expected
+            );
+            // The legacy colour pointer is a new pointer of 24 bpp
+            let color = encode_vec(&attribute.color_pointer).unwrap();
+            assert_eq!(update(UpdateCode::ColorPointer, &color), expected);
+        }
+    }
 
     /// A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent a
     /// Set Error Info PDU; a client that set it is.

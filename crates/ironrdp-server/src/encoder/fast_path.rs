@@ -45,6 +45,12 @@ impl UpdateFragmenter {
         }
     }
 
+    /// The update code and the whole payload, for an update sent another way than fast-path
+    /// (a pointer update on the mouse cursor channel).
+    pub(crate) fn into_parts(self) -> (UpdateCode, Vec<u8>) {
+        (self.code, self.data)
+    }
+
     pub(crate) fn size_hint(&self) -> usize {
         FASTPATH_HEADER_SIZE + cmp::min(self.data.len(), MAX_FASTPATH_UPDATE_SIZE)
     }
