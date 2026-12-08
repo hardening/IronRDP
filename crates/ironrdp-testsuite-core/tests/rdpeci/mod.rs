@@ -6,6 +6,7 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, Synchroni
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_rdpeci::client::CoreInputClient;
 use ironrdp_rdpeci::pdu::{CoreInputPdu, InitRequestPdu, InitResponsePdu, InputPdu, ProtocolVersion};
+use ironrdp_rdpeci::server::CoreInputServer;
 
 const CHANNEL_ID: u32 = 7;
 
@@ -250,4 +251,71 @@ fn client_requires_a_new_exchange_after_reopening() {
     assert!(!client.ready());
     client.start(CHANNEL_ID).expect("restart core input channel");
     assert!(!client.ready());
+}
+
+// oracle: spec MS-RDPECI §3.2.5.1
+#[test]
+fn server_answers_the_init_request_with_version_1() {
+    let mut server = CoreInputServer::new();
+
+    assert!(server.start(CHANNEL_ID).expect("start core input channel").is_empty());
+    assert!(!server.is_ready());
+    let messages = server.process(CHANNEL_ID, &INIT_REQUEST).expect("process init request");
+    let encoded = messages
+        .iter()
+        .map(|message| encode_vec(message.as_ref()).expect("encode DVC message"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(encoded, [INIT_RESPONSE_CAPTURE[..16].to_vec()]);
+    assert!(server.is_ready());
+}
+
+// oracle: spec MS-RDPECI §3.2.5.2
+#[test]
+fn server_gives_the_input_events_once_ready() {
+    let mut server = CoreInputServer::new();
+    server.start(CHANNEL_ID).expect("start core input channel");
+
+    server
+        .process(CHANNEL_ID, &INPUT)
+        .expect("input before the init request");
+    assert!(server.take_events().is_empty());
+
+    server.process(CHANNEL_ID, &INIT_REQUEST).expect("process init request");
+    server.process(CHANNEL_ID, &INPUT).expect("process input");
+    assert_eq!(server.take_events(), spec_input_events());
+    assert!(server.take_events().is_empty());
+}
+
+// The server supports only version 1.0: a client without it gets no response and stays on fast-path.
+#[test]
+fn server_does_not_answer_a_request_without_version_1() {
+    let mut server = CoreInputServer::new();
+    server.start(CHANNEL_ID).expect("start core input channel");
+    let mut request = INIT_REQUEST;
+    request[5] = 0x02; // protocolVersionMin: 0x0200
+    request[7] = 0x02; // protocolVersionMax: 0x0200
+
+    assert!(
+        server
+            .process(CHANNEL_ID, &request)
+            .expect("process init request")
+            .is_empty()
+    );
+    assert!(!server.is_ready());
+}
+
+#[test]
+fn server_requires_a_new_exchange_after_reopening() {
+    let mut server = CoreInputServer::new();
+    server.start(CHANNEL_ID).expect("start core input channel");
+    server.process(CHANNEL_ID, &INIT_REQUEST).expect("process init request");
+
+    server.close(CHANNEL_ID);
+    assert!(!server.is_ready());
+    server.start(CHANNEL_ID).expect("restart core input channel");
+    server
+        .process(CHANNEL_ID, &INPUT)
+        .expect("input before the init request");
+    assert!(server.take_events().is_empty());
 }
