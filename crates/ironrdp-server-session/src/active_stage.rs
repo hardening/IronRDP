@@ -169,6 +169,13 @@ impl ServerActiveStage {
     }
 
     /// Whether the client advertised `SUPPORT_HEART_BEAT_PDU` in its GCC Client Core Data.
+    /// Encodes DRDYNVC messages of the server's own (a dynamic channel's data): each Data PDU of
+    /// a channel moved onto the UDP tunnel goes there ([`ServerActiveStageOutput::TunnelData`]),
+    /// the rest over TCP ([`ServerActiveStageOutput::ResponseFrame`]).
+    pub fn encode_dvc_messages(&mut self, messages: Vec<SvcMessage>) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor.encode_dvc_messages(messages)
+    }
+
     /// Chooses the dynamic channels moved onto the UDP transport, by name.
     ///
     /// Once the client confirmed a multitransport tunnel, one Soft-Sync Request moves the dynamic

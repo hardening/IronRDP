@@ -40,27 +40,31 @@ pub(crate) struct Processor {
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 pub(crate) fn process(frame: &[u8], core_mouse: bool) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
     let input: FastPathInput = decode(frame).map_err(ServerSessionError::decode)?;
-    let mouse_output = |event: MouseEvent| core_mouse.then_some(ServerActiveStageOutput::Mouse(event));
     Ok(input
         .input_events()
         .iter()
-        .filter_map(|event| match *event {
-            FastPathInputEvent::KeyboardEvent(flags, key) => {
-                Some(ServerActiveStageOutput::Keyboard((key, flags).into()))
-            }
-            FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => {
-                Some(ServerActiveStageOutput::Keyboard((key, flags).into()))
-            }
-            FastPathInputEvent::SyncEvent(flags) => Some(ServerActiveStageOutput::Keyboard(flags.into())),
-            FastPathInputEvent::MouseEvent(mouse) => mouse_output(mouse.into()),
-            FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
-            FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
-            FastPathInputEvent::QoeEvent(quality) => {
-                warn!(quality, "Received QoE");
-                None
-            }
-        })
+        .filter_map(|event| input_output(event, core_mouse))
         .collect())
+}
+
+/// What a fast-path input event gives, or a core input channel's (MS-RDPECI: the same events).
+/// Mouse events only when `core_mouse`: Advanced Input may own the mouse.
+pub(crate) fn input_output(event: &FastPathInputEvent, core_mouse: bool) -> Option<ServerActiveStageOutput> {
+    let mouse_output = |event: MouseEvent| core_mouse.then_some(ServerActiveStageOutput::Mouse(event));
+    match *event {
+        FastPathInputEvent::KeyboardEvent(flags, key) => Some(ServerActiveStageOutput::Keyboard((key, flags).into())),
+        FastPathInputEvent::UnicodeKeyboardEvent(flags, key) => {
+            Some(ServerActiveStageOutput::Keyboard((key, flags).into()))
+        }
+        FastPathInputEvent::SyncEvent(flags) => Some(ServerActiveStageOutput::Keyboard(flags.into())),
+        FastPathInputEvent::MouseEvent(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
+        FastPathInputEvent::QoeEvent(quality) => {
+            warn!(quality, "Received QoE");
+            None
+        }
+    }
 }
 
 impl Processor {
@@ -183,6 +187,14 @@ impl UpdateFragmenter {
     }
 
     /// The size of a buffer large enough for any fragment.
+    /// The update code and the whole payload, for an update sent another way than fast-path
+    /// (a pointer update on the mouse cursor channel, [MS-RDPEMSC]).
+    ///
+    /// [MS-RDPEMSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemsc/
+    pub fn into_parts(self) -> (UpdateCode, Vec<u8>) {
+        (self.code, self.data)
+    }
+
     pub fn size_hint(&self) -> usize {
         FASTPATH_HEADER_SIZE + cmp::min(self.data.len(), MAX_FASTPATH_UPDATE_SIZE)
     }

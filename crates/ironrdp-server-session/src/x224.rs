@@ -10,6 +10,7 @@ use ironrdp_core::{MonotonicInstant, decode};
 use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{DrdynvcServerPdu, SoftSyncTunnelType};
+use ironrdp_rdpeci::CoreInputServer;
 use ironrdp_pdu::gcc::{ChannelName, ClientEarlyCapabilityFlags};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::input::InputEventPdu;
@@ -721,6 +722,18 @@ impl Processor {
         encode_send_data_indication(self.user_channel_id, self.io_channel_id, user_data)
     }
 
+    /// Encodes DRDYNVC messages of the server's own, routing each Data PDU of a dynamic channel
+    /// moved onto the UDP tunnel there, and the rest over TCP.
+    pub(crate) fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        let channel_id = self
+            .get_channel_id_by_type::<DrdynvcServer>()
+            .ok_or_else(|| ServerSessionError::general("DRDYNVC channel not found"))?;
+        self.encode_drdynvc_output(channel_id, messages)
+    }
+
     /// Encodes the DRDYNVC messages that answer a DRDYNVC PDU, routing each Data PDU of a
     /// dynamic channel moved onto the UDP tunnel there, and the rest over TCP.
     fn encode_drdynvc_output(
@@ -762,10 +775,23 @@ impl Processor {
 
     /// Takes what the built-in dynamic channels received while processing DRDYNVC data.
     fn take_dvc_events(&mut self) -> Vec<ServerActiveStageOutput> {
+        let core_mouse = !self.advanced_input_owns_mouse();
         let Some(drdynvc) = self.get_svc_processor_mut::<DrdynvcServer>() else {
             return Vec::new();
         };
         let mut outputs = Vec::new();
+        // Core input (MS-RDPECI): the fast-path input events, on a dynamic channel
+        if let Some(id) = drdynvc.get_channel_id_by_type::<CoreInputServer>()
+            && let Some(mut core_input) = drdynvc.dvc_by_id_mut::<CoreInputServer>(id)
+        {
+            outputs.extend(
+                core_input
+                    .processor_mut()
+                    .take_events()
+                    .iter()
+                    .filter_map(|event| crate::fast_path::input_output(event, core_mouse)),
+            );
+        }
         if let Some(id) = drdynvc.get_channel_id_by_type::<AInputHandler>()
             && let Some(mut ainput) = drdynvc.dvc_by_id_mut::<AInputHandler>(id)
         {
