@@ -1458,6 +1458,17 @@ pub enum MixedTilePayload {
     /// Identical on the wire to [`MixedTilePayload::Avc444`] except for how
     /// the client combines the two views, so it takes the same [`Avc444Tile`].
     Avc444v2(Avc444Tile),
+    /// A copy of `source_rectangle` of surface `source_surface_id` to each of
+    /// `destination_points` of the frame's surface (`SurfaceToSurface`,
+    /// MS-RDPEGFX 2.2.2.6): a window moved, a scroll. The client copies the
+    /// pixels it has, in the order of the frame, so a copy before the tiles
+    /// moves what they then repaint around. It isn't a codec: it doesn't count
+    /// in the mix of codecs of the frame.
+    SurfaceToSurface {
+        source_surface_id: u16,
+        source_rectangle: ExclusiveRectangle,
+        destination_points: Vec<Point>,
+    },
 }
 
 /// One H.264 sub-stream of an [`Avc444Tile`]: the regions it covers and its
@@ -3166,14 +3177,17 @@ impl GraphicsPipelineServer {
 
         // Tiles of one codec family are never a mix; an AVC tile beside a tile of
         // another family needs the 10.4 floor (AVC444 and AVC444v2 count as one family).
+        // A copy isn't a codec.
         let family = |tile: &MixedTilePayload| match tile {
-            MixedTilePayload::ClearCodec { .. } => 0,
-            MixedTilePayload::RemoteFxProgressive { .. } => 1,
-            MixedTilePayload::Avc420 { .. } => 2,
-            MixedTilePayload::Avc444(_) | MixedTilePayload::Avc444v2(_) => 3,
+            MixedTilePayload::ClearCodec { .. } => Some(0),
+            MixedTilePayload::RemoteFxProgressive { .. } => Some(1),
+            MixedTilePayload::Avc420 { .. } => Some(2),
+            MixedTilePayload::Avc444(_) | MixedTilePayload::Avc444v2(_) => Some(3),
+            MixedTilePayload::SurfaceToSurface { .. } => None,
         };
-        let has_avc = tiles.iter().any(|tile| 2 <= family(tile));
-        let mixes_codecs = tiles.iter().any(|tile| family(tile) != family(&tiles[0]));
+        let families: Vec<u8> = tiles.iter().filter_map(family).collect();
+        let has_avc = families.iter().any(|family| 2 <= *family);
+        let mixes_codecs = families.iter().any(|family| *family != families[0]);
         if has_avc && mixes_codecs && !self.codec_caps.avc420_in_mixed_frames {
             trace!(
                 reason = "AVC beside another codec is not promised by the negotiated capabilities",
@@ -3204,6 +3218,36 @@ impl GraphicsPipelineServer {
                         .as_ref()
                         .and_then(|stream2| Self::avc_regions_refusal(surface, &stream2.regions))
                 })
+            }
+            MixedTilePayload::SurfaceToSurface {
+                source_surface_id,
+                source_rectangle,
+                destination_points,
+            } => {
+                let Some(source) = self.surfaces.get(*source_surface_id) else {
+                    return Some("SurfaceToSurface source surface is unknown");
+                };
+                if !Self::rect_fits_surface(source, source_rectangle) {
+                    return Some("SurfaceToSurface source is empty or outside its surface");
+                }
+                let (width, height) = (
+                    source_rectangle.right - source_rectangle.left,
+                    source_rectangle.bottom - source_rectangle.top,
+                );
+                // INVARIANT: destPtsCount is 16-bit, and the points are signed RDPGFX_POINT16s.
+                let fits = |point: &Point| {
+                    i16::try_from(point.x).is_ok()
+                        && i16::try_from(point.y).is_ok()
+                        && point.x.checked_add(width).is_some_and(|right| right <= surface.width)
+                        && point
+                            .y
+                            .checked_add(height)
+                            .is_some_and(|bottom| bottom <= surface.height)
+                };
+                (destination_points.is_empty()
+                    || u16::try_from(destination_points.len()).is_err()
+                    || !destination_points.iter().all(fits))
+                .then_some("SurfaceToSurface destinations are none or outside the surface")
             }
         });
         if let Some(reason) = refusal {
@@ -3270,6 +3314,19 @@ impl GraphicsPipelineServer {
                             surface,
                             &tile,
                         )));
+                }
+                MixedTilePayload::SurfaceToSurface {
+                    source_surface_id,
+                    source_rectangle,
+                    destination_points,
+                } => {
+                    self.output_queue
+                        .push_back(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                            source_surface_id,
+                            destination_surface_id: surface_id,
+                            source_rectangle,
+                            destination_points,
+                        }));
                 }
             }
         }

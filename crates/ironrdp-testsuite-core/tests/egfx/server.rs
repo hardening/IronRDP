@@ -675,6 +675,19 @@ fn clearcodec_tile(left: u16, top: u16, right: u16, bottom: u16) -> MixedTilePay
     }
 }
 
+fn copy_tile(source_surface_id: u16, left: u16, top: u16, right: u16, bottom: u16, x: u16, y: u16) -> MixedTilePayload {
+    MixedTilePayload::SurfaceToSurface {
+        source_surface_id,
+        source_rectangle: ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        destination_points: vec![Point { x, y }],
+    }
+}
+
 fn avc420_tile(region: Avc420Region) -> MixedTilePayload {
     MixedTilePayload::Avc420 {
         regions: vec![region],
@@ -736,6 +749,36 @@ fn mixed_frame_sends_each_tile_in_order_inside_one_frame() {
     assert_eq!(server.frames_in_flight(), 1);
 }
 
+/// A copy goes in the frame where it is, before the tiles that follow it, and
+/// isn't a codec: beside AVC420 alone, the frame doesn't mix codecs.
+#[test]
+fn mixed_frame_sends_copies_in_order() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    });
+
+    let tiles = vec![
+        copy_tile(surface_id, 0, 0, 32, 16, 4, 40),
+        avc420_tile(Avc420Region::new(0, 0, 32, 32, 22, 78)),
+    ];
+    let frame_id = server
+        .send_mixed_frame(surface_id, tiles, 42)
+        .expect("queue mixed frame");
+
+    let pdus = decode_drained_pdus(&mut server);
+    assert_eq!(pdus.len(), 4);
+    assert!(matches!(&pdus[0], GfxPdu::StartFrame(start) if start.frame_id == frame_id));
+    let GfxPdu::SurfaceToSurface(copy) = &pdus[1] else {
+        panic!("expected SurfaceToSurface, got {:?}", pdus[1]);
+    };
+    assert_eq!(copy.source_surface_id, surface_id);
+    assert_eq!(copy.destination_surface_id, surface_id);
+    assert_eq!(copy.source_rectangle.right, 32);
+    assert_eq!(copy.destination_points, [Point { x: 4, y: 40 }]);
+    assert!(matches!(&pdus[2], GfxPdu::WireToSurface1(wire) if wire.codec_id == Codec1Type::Avc420));
+    assert!(matches!(&pdus[3], GfxPdu::EndFrame(end) if end.frame_id == frame_id));
+}
+
 #[rstest]
 #[case::empty_clearcodec_destination(clearcodec_tile(8, 8, 8, 16))]
 #[case::clearcodec_destination_past_the_surface(clearcodec_tile(0, 0, 65, 16))]
@@ -748,6 +791,15 @@ fn mixed_frame_sends_each_tile_in_order_inside_one_frame() {
 #[case::avc420_qp_above_51(avc420_tile(Avc420Region::new(0, 0, 32, 32, 52, 78)))]
 #[case::avc420_qp_too_large_for_the_field(avc420_tile(Avc420Region::new(0, 0, 32, 32, 64, 78)))]
 #[case::avc420_quality_above_100(avc420_tile(Avc420Region::new(0, 0, 32, 32, 22, 101)))]
+#[case::copy_from_an_unknown_surface(copy_tile(99, 0, 0, 16, 16, 8, 8))]
+#[case::copy_of_an_empty_rectangle(copy_tile(1, 8, 0, 8, 16, 8, 8))]
+#[case::copy_from_past_the_surface(copy_tile(1, 0, 0, 65, 16, 0, 0))]
+#[case::copy_to_past_the_surface(copy_tile(1, 0, 0, 16, 16, 49, 0))]
+#[case::copy_to_nowhere(MixedTilePayload::SurfaceToSurface {
+    source_surface_id: 1,
+    source_rectangle: ExclusiveRectangle { left: 0, top: 0, right: 16, bottom: 16 },
+    destination_points: Vec::new(),
+})]
 fn mixed_frame_rejects_invalid_tiles_without_queueing(#[case] bad_tile: MixedTilePayload) {
     let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V10_4 {
         flags: CapabilitiesV104Flags::SMALL_CACHE,
