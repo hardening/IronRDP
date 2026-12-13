@@ -13,7 +13,7 @@ use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use tracing::trace;
+use tracing::{debug, trace};
 
 /// State of a slot in the receive window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,8 @@ impl RecvWindow {
             && self.reorder_buf.len() >= self.max_entries
             && !self.reorder_buf.contains_key(&channel_seq)
         {
-            trace!(
+            // Refused unacknowledged, so the peer can only resend it: worth seeing in the logs.
+            debug!(
                 data_seq,
                 channel_seq,
                 next_channel_seq = self.next_channel_seq,
@@ -175,7 +176,8 @@ impl RecvWindow {
 
         // Ignore packets beyond the window limit.
         if index >= u64::try_from(self.max_entries).expect("max_entries fits in u64") {
-            trace!(
+            // Dropped unacknowledged, as for a full reorder buffer.
+            debug!(
                 data_seq,
                 base_seq = self.base_seq,
                 max_entries = self.max_entries,

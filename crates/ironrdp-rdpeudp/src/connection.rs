@@ -155,7 +155,7 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             initial_sequence_number: 0,
-            log_window_size: 6,
+            log_window_size: DEFAULT_LOG_WINDOW_SIZE,
             upstream_mtu: 1232,
             downstream_mtu: 1232,
             idle_timeout: Duration::from_secs(65),
@@ -243,6 +243,21 @@ fn v1_vector_capacity(bytes: usize) -> usize {
     let padded = bytes / DWORD_BYTES * DWORD_BYTES;
     padded.saturating_sub(2 /* uAckVectorSize */)
 }
+
+/// The most chunks the send buffer holds, whatever the window: 8 windows of 64 packets.
+///
+/// Every chunk queued here waits behind the others, so a bound that grew with a 4096-packet window
+/// would let a writer queue tens of megabytes, and seconds of latency, ahead of the link.
+const SEND_BUFFER_MAX_ENTRIES: usize = 512;
+
+/// The default `log_window_size`: 4096 packets, as Windows servers advertise (Windows App uses 13).
+///
+/// The window bounds both directions. The peer keeps at most `2^min(ours, its) - 2` packets
+/// outstanding (Windows App's `CUDPRateController` budget), and our receive window takes no
+/// packet more than a window past the first missing one. At 64 packets, one hole, or a burst of
+/// Windows App's dummy probe packets, filled it: every later packet was dropped unacknowledged,
+/// and the client stalled for minutes waiting on acknowledgements.
+const DEFAULT_LOG_WINDOW_SIZE: u8 = 12;
 
 /// MS-RDPEUDP 2.2.2.6: an ACK-of-ACKs SHOULD follow every 20 datagrams.
 const V1_ACK_OF_ACKS_INTERVAL: u32 = 20;
@@ -750,7 +765,8 @@ impl RdpeudpConnection {
         // would add before pushing any of them, since pushing part of a
         // split chunk set and rejecting the rest would corrupt the byte
         // stream the receiving end reassembles.
-        let max_entries = SEND_BUFFER_WINDOW_MULTIPLE * (1usize << usize::from(self.config.log_window_size));
+        let max_entries = (SEND_BUFFER_WINDOW_MULTIPLE * (1usize << usize::from(self.config.log_window_size)))
+            .min(SEND_BUFFER_MAX_ENTRIES);
         let chunks_needed = data.len().div_ceil(max_payload).max(1);
         if self.send_buffer.len() + chunks_needed > max_entries {
             trace!(
@@ -1649,6 +1665,13 @@ impl RdpeudpConnection {
             dummy = prefix.is_dummy(),
             "Received v2 packet"
         );
+
+        // Every header carries the sender's LogWindowSize. Windows App keeps no more packets
+        // outstanding than the smaller of its window and its peer's, and so do we.
+        if let (Some(params), Some(send_window)) = (self.params.as_ref(), self.send_window.as_mut()) {
+            let log_window_size = packet.header.log_window_size.min(params.log_window_size);
+            send_window.set_peer_window(1u16 << u16::from(log_window_size));
+        }
 
         // Process ACK payload (cumulative acknowledgment)
         if let Some(ref ack) = packet.ack {

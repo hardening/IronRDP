@@ -133,14 +133,12 @@ impl LossDetector {
         // declared-lost packet are also lost.
         let highest_lost = *lost_seqs.iter().max().expect("lost_seqs is non-empty");
 
-        for entry in send_window.pending_entries() {
-            if entry.data_seq < highest_lost && !lost_seqs.contains(&entry.data_seq) {
-                lost_seqs.push(entry.data_seq);
-            }
-        }
-
-        // Sort for deterministic ordering.
-        lost_seqs.sort_unstable();
+        // Pending entries come in DataSeqNum order, so this list is sorted too.
+        let lost_seqs: Vec<u64> = send_window
+            .pending_entries()
+            .map(|entry| entry.data_seq)
+            .take_while(|data_seq| *data_seq <= highest_lost)
+            .collect();
         trace!(
             highest_lost,
             lost_count = lost_seqs.len(),

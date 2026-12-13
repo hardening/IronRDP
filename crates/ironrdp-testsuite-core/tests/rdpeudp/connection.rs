@@ -745,7 +745,7 @@ fn handle_datagram_after_close_returns_error() {
 #[test]
 fn config_default() {
     let config = ConnectionConfig::default();
-    assert_eq!(config.log_window_size, 6);
+    assert_eq!(config.log_window_size, 12);
     assert_eq!(config.upstream_mtu, 1232);
     assert_eq!(config.downstream_mtu, 1232);
     assert_eq!(config.idle_timeout, Duration::from_secs(65));
@@ -2126,4 +2126,124 @@ proptest::proptest! {
         }
         proptest::prop_assert_eq!(client.poll_event(), None);
     }
+}
+// ── Windows App as the peer ──
+//
+// Windows App keeps up to 2^min(its LogWindowSize, ours) - 2 packets outstanding counted from its
+// lowest unresolved one, and it advertises 13. The tests below play its side with hand-built
+// packets.
+
+/// A server on the default configuration, established with a client whose own packets the tests
+/// then build by hand.
+fn establish_default_server() -> (RdpeudpConnection, MonotonicInstant) {
+    let t = now();
+    let mut client = RdpeudpConnection::connect(default_config(100), t).expect("connect");
+    let syn = client.poll_transmit(t).expect("SYN");
+    let syn_dg: V1Datagram = decode(&syn.contents).expect("decode SYN");
+    let server_config = ConnectionConfig {
+        initial_sequence_number: 200,
+        cookie_hash: Some(TEST_COOKIE_HASH),
+        ..ConnectionConfig::default()
+    };
+    let mut server = RdpeudpConnection::accept(server_config, &syn_dg, t).expect("accept");
+    let mut syn_ack = server.poll_transmit(t).expect("SYN+ACK").contents;
+    client
+        .handle_datagram(&mut syn_ack, later(t, 50))
+        .expect("handle SYN+ACK");
+    let mut final_ack = client.poll_transmit(later(t, 50)).expect("final ACK").contents;
+    server
+        .handle_datagram(&mut final_ack, later(t, 100))
+        .expect("handle ACK");
+    while server.poll_event().is_some() {}
+    (server, t)
+}
+
+/// A data packet as Windows App sends it.
+fn peer_data_packet(log_window_size: u8, data_seq: u16, channel_seq: u16) -> Vec<u8> {
+    let packet = V2Packet {
+        header: V2Header {
+            flags: V2Flags::DATA,
+            log_window_size,
+        },
+        ack: None,
+        overhead_size: None,
+        delay_ack_info: None,
+        ack_of_acks: None,
+        data_header: Some(DataHeader { data_seq_num: data_seq }),
+        ack_vector: None,
+        data_body: Some(DataBody {
+            channel_seq_num: channel_seq,
+            data: vec![u8::try_from(channel_seq % 256).expect("modulo 256 fits in u8")],
+        }),
+    };
+    let mut wire = Vec::new();
+    encode_with_prefix(&encode_vec(&packet).expect("encode"), false, &mut wire).expect("prefix");
+    wire
+}
+
+fn decode_v2(transmit: Transmit) -> V2Packet {
+    let mut bytes = transmit.contents;
+    let (_, packet_bytes) = decode_with_prefix(&mut bytes).expect("prefix");
+    decode(packet_bytes).expect("decode")
+}
+
+/// One lost packet followed by a hundred more, the shape of the burst that froze Windows App
+/// sessions: every later packet is acknowledged, and the resend delivers the whole stream.
+///
+/// With a 64-packet window, the packets more than 64 past the hole were dropped
+/// unacknowledged, and Windows App held its resend back waiting for acknowledgements.
+#[test]
+fn a_hole_followed_by_more_than_64_packets_keeps_being_acknowledged() {
+    let (mut server, t) = establish_default_server();
+    let at = later(t, 200);
+
+    // DataSeqNum 1000 carries channel 1; 1001 (channel 2) is lost; 1002..=1101 carry 3..=102.
+    let mut last_ack = None;
+    for (data_seq, channel_seq) in core::iter::once((1000u16, 1u16)).chain((1002..=1101).zip(3..=102)) {
+        let mut wire = peer_data_packet(13, data_seq, channel_seq);
+        server.handle_datagram(&mut wire, at).expect("handle data");
+        while let Some(transmit) = server.poll_transmit(at) {
+            last_ack = Some(decode_v2(transmit));
+        }
+    }
+
+    let vector = last_ack
+        .and_then(|packet| packet.ack_vector)
+        .expect("an acknowledgment vector over the hole");
+    assert_eq!(vector.base_seq_num, 1001, "the vector starts at the hole");
+    let covered: u16 = vector.entries.iter().map(|entry| entry.coverage()).sum();
+    assert_eq!(covered, 101, "the vector covers every packet up to 1101");
+
+    // The resend of channel 2, under a new DataSeqNum, releases everything.
+    let mut wire = peer_data_packet(13, 1102, 2);
+    server.handle_datagram(&mut wire, at).expect("handle resend");
+    let received = drain_received(&mut server);
+    assert_eq!(received.len(), 102, "the whole stream is delivered");
+    for (chunk, channel_seq) in received.iter().zip(1u16..) {
+        assert_eq!(chunk, &vec![u8::try_from(channel_seq % 256).expect("fits")]);
+    }
+}
+
+/// The LogWindowSize in the peer's headers bounds what we keep outstanding, as Windows App does
+/// for its own sending.
+#[test]
+fn the_peer_log_window_size_bounds_what_is_outstanding() {
+    let (mut server, t) = establish_default_server();
+    let at = later(t, 200);
+
+    let mut wire = peer_data_packet(2, 1000, 1);
+    server.handle_datagram(&mut wire, at).expect("handle data");
+    while server.poll_transmit(at).is_some() {}
+
+    for _ in 0..100 {
+        server.send(vec![0xAA; 4]).expect("send");
+    }
+    let mut sent = 0;
+    while server.poll_transmit(at).is_some() {
+        sent += 1;
+    }
+    assert_eq!(
+        sent, 4,
+        "a peer advertising LogWindowSize 2 takes 4 packets outstanding"
+    );
 }

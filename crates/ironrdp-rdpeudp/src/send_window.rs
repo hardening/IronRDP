@@ -223,7 +223,8 @@ impl SendWindow {
     /// window accounting), or `None` if the seq was not found or
     /// was already received.
     pub(crate) fn mark_received(&mut self, data_seq: u64) -> Option<usize> {
-        let entry = self.entries.iter_mut().find(|e| e.data_seq == data_seq)?;
+        let index = self.index_of(data_seq)?;
+        let entry = &mut self.entries[index];
 
         let size = entry.payload.take()?.len();
         let channel_seq = entry.channel_seq;
@@ -301,7 +302,7 @@ impl SendWindow {
     ///
     /// Returns `None` if not found or not Pending.
     pub(crate) fn mark_lost(&mut self, data_seq: u64) -> Option<LostPacketInfo> {
-        let entry_idx = self.entries.iter().position(|e| e.data_seq == data_seq)?;
+        let entry_idx = self.index_of(data_seq)?;
 
         let data = self.entries[entry_idx].payload.take()?;
         let size = data.len();
@@ -330,7 +331,18 @@ impl SendWindow {
 
     /// Get an entry by DataSeqNum (for loss detection timing checks).
     pub(crate) fn get_by_data_seq(&self, data_seq: u64) -> Option<&SendEntry> {
-        self.entries.iter().find(|e| e.data_seq == data_seq)
+        self.index_of(data_seq).map(|index| &self.entries[index])
+    }
+
+    /// The index of the entry for `data_seq`.
+    ///
+    /// `entries` stays sorted by DataSeqNum: numbers are assigned in
+    /// increasing order, pushed at the back, and only ever removed. A binary search keeps an
+    /// acknowledgment covering a whole 4096-packet window from costing a scan per packet.
+    fn index_of(&self, data_seq: u64) -> Option<usize> {
+        self.entries
+            .binary_search_by_key(&data_seq, |entry| entry.data_seq)
+            .ok()
     }
 
     /// Iterate over all Pending entries (for loss detection scans).
