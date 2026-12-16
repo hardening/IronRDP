@@ -29,6 +29,7 @@ use core::time::Duration;
 use ironrdp_core::{decode, encode_vec};
 use tracing::{debug, trace, warn};
 
+use crate::arrivals::Arrivals;
 use crate::congestion::CongestionControl;
 use crate::error::{RdpeudpError, RdpeudpErrorExt as _, SendError};
 use crate::loss::LossDetector;
@@ -435,23 +436,9 @@ pub struct RdpeudpConnection {
     /// first RTT estimate. `None` until the first SYN or SYN+ACK goes out.
     handshake_sent_at: Option<MonotonicInstant>,
 
-    /// When the earliest currently-unacknowledged data arrived, `None` when
-    /// nothing is owed an acknowledgment.
-    ///
-    /// Set the first time [`process_data`]/[`process_dummy_data`] has
-    /// something new to acknowledge and [`Timer::AckDelay`] is not already
-    /// armed, matching that timer's own arm condition. Read by
-    /// [`build_ack_payload`]/[`build_ack_vector_payload`] to report the real
-    /// `received_ts` and the real gap between receipt and acknowledgment,
-    /// and cleared by [`commit_acknowledgement`] once that acknowledgment has
-    /// actually gone out.
-    ///
-    /// [`process_data`]: RdpeudpConnection::process_data
-    /// [`process_dummy_data`]: RdpeudpConnection::process_dummy_data
-    /// [`build_ack_payload`]: RdpeudpConnection::build_ack_payload
-    /// [`build_ack_vector_payload`]: RdpeudpConnection::build_ack_vector_payload
-    /// [`commit_acknowledgement`]: RdpeudpConnection::commit_acknowledgement
-    ack_delay_started_at: Option<MonotonicInstant>,
+    /// When the latest data packets arrived, for the receive timestamps the
+    /// acknowledgments carry.
+    arrivals: Arrivals,
 
     /// Remote timestamp reference for reconstruction.
     remote_timestamp_ref: u64,
@@ -703,7 +690,7 @@ impl RdpeudpConnection {
             handshake_datagram: None,
             handshake_retransmits: 0,
             handshake_sent_at: None,
-            ack_delay_started_at: None,
+            arrivals: Arrivals::default(),
             remote_timestamp_ref: 0,
             wire_buf: Vec::with_capacity(1400),
             v1_next_coded: 0,
@@ -1126,7 +1113,6 @@ impl RdpeudpConnection {
             let ack_delay = self.ack_delay_timeout();
             trace!(ack_delay_ms = ack_delay.as_millis(), "Armed ACK delay timer");
             self.timers.set(Timer::AckDelay, now + ack_delay);
-            self.ack_delay_started_at = Some(now);
         }
     }
 
@@ -1937,6 +1923,7 @@ impl RdpeudpConnection {
             return;
         }
 
+        self.arrivals.record(data_seq, now);
         self.ack_pending = true;
         self.arm_ack_delay(now);
     }
@@ -1969,6 +1956,8 @@ impl RdpeudpConnection {
         );
 
         if is_new {
+            self.arrivals.record(data_seq, now);
+
             // Drain ordered data for application delivery
             let delivered = recv_window.drain_ordered();
             for chunk in delivered {
@@ -2364,37 +2353,44 @@ impl RdpeudpConnection {
     /// window past packets whose acknowledgment never reached the wire.
     fn commit_acknowledgement(&mut self) {
         if let Some(recv_window) = self.recv_window.as_mut() {
+            self.arrivals.acknowledged(recv_window.highest_seq());
             recv_window.release_acknowledged();
         }
-        self.ack_delay_started_at = None;
     }
 
     /// Convert an instant to the wire timestamp's 4us units.
-    ///
-    /// `MonotonicInstant` is millisecond resolution, an exact multiple of
-    /// the 4us unit, so this loses no precision the crate's time model has
-    /// in the first place.
     fn timestamp_units(instant: MonotonicInstant) -> u64 {
-        seq::us_to_timestamp_units(instant.as_millis() * 1_000)
+        seq::us_to_timestamp_units(instant.as_micros())
     }
 
+    /// The time between a packet's arrival and the acknowledgment for it, in
+    /// whole milliseconds, rounded to the nearest: the sender subtracts it from
+    /// its round trip sample.
+    fn ack_time_gap_ms(received_at: MonotonicInstant, now: MonotonicInstant) -> u64 {
+        let micros = u64::try_from(now.duration_since(received_at).as_micros()).unwrap_or(u64::MAX);
+        micros.saturating_add(500) / 1_000
+    }
+
+    /// The cumulative ACK: everything through the highest packet received.
+    ///
+    /// It carries when that packet arrived ([MS-RDPEUDP2] 2.2.1.2.1), and
+    /// when the ones just below it did, in `delayAckTimeAdditions`, for those
+    /// that are acknowledged for the first time: each is a delay sample for
+    /// the sender. A packet whose arrival is no longer known, only possible
+    /// with nothing received yet, is stamped with the current time.
     fn build_ack_payload(&self, recv_window: &RecvWindow, now: MonotonicInstant) -> AckPayload {
-        // seq_num = highest sequentially received DataSeqNum
-        // For cumulative ACK, this is base_seq + count of contiguous received - 1,
-        // but recv_window.highest_seq() gives us the overall highest.
-        // For a true cumulative ACK without gaps, highest_seq is correct.
-        // When gaps exist, we use ACKVEC instead.
         let cumulative_seq = recv_window.highest_seq();
-        let received_at = self.ack_delay_started_at.unwrap_or(now);
+        let received_at = self.arrivals.arrival(cumulative_seq).unwrap_or(now);
+        let delayed = self.arrivals.delayed_acks(cumulative_seq);
 
         AckPayload {
             seq_num: seq::truncate_seq(cumulative_seq),
             received_ts: seq::truncate_timestamp(Self::timestamp_units(received_at)),
             // MS-RDPEUDP2 2.2.1.2.1 gives this field the full 0..=255 range,
             // unlike the vector payload's equivalent below.
-            send_ack_time_gap: u8::try_from(now.duration_since(received_at).as_millis()).unwrap_or(u8::MAX),
-            delay_ack_time_scale: 0,
-            delay_ack_time_additions: Vec::new(),
+            send_ack_time_gap: u8::try_from(Self::ack_time_gap_ms(received_at, now)).unwrap_or(u8::MAX),
+            delay_ack_time_scale: delayed.scale,
+            delay_ack_time_additions: delayed.additions,
         }
     }
 
@@ -2416,7 +2412,6 @@ impl RdpeudpConnection {
     /// connection on a vector whose first entry is a received run ("the
     /// first element should not be an ACK").
     fn build_ack_vector_payload(&self, recv_window: &RecvWindow, now: MonotonicInstant) -> AckVectorPayload {
-        let received_at = self.ack_delay_started_at.unwrap_or(now);
         let mut ack_vec = recv_window.ack_vector();
         let mut base_seq = recv_window.base_seq();
         if let Some(&(true, received)) = ack_vec.first() {
@@ -2442,16 +2437,40 @@ impl RdpeudpConnection {
             }
         }
 
+        // The timestamp is when the highest packet the vector reports as
+        // received arrived ([MS-RDPEUDP2] 2.2.1.2.6): the sender takes its
+        // delay sample from that packet. Left out when that arrival is no
+        // longer known, which only a vector truncated far below the highest
+        // packet can lead to: a wrong one reads as queueing delay.
+        let mut next_seq = base_seq;
+        let mut highest_received = base_seq.checked_sub(1);
+        for entry in &entries {
+            match *entry {
+                AckVectorEntry::RunLength { received, length } => {
+                    next_seq += u64::from(length);
+                    if received {
+                        highest_received = Some(next_seq - 1);
+                    }
+                }
+                AckVectorEntry::StateMap { bitmap } => {
+                    for bit in 0..7 {
+                        if (bitmap >> bit) & 1 == 1 {
+                            highest_received = Some(next_seq + bit);
+                        }
+                    }
+                    next_seq += 7;
+                }
+            }
+        }
+        let received_at = highest_received.and_then(|seq| self.arrivals.arrival(seq));
+
         AckVectorPayload {
             base_seq_num: seq::truncate_seq(base_seq),
-            timestamp: Some(seq::truncate_timestamp(Self::timestamp_units(received_at))),
+            timestamp: received_at.map(|at| seq::truncate_timestamp(Self::timestamp_units(at))),
             // MS-RDPEUDP2 2.2.1.2.6 reserves 255 to mean "invalid, MUST NOT
             // be used", unlike the cumulative payload's equivalent above.
-            send_ack_time_gap_ms: Some(
-                u8::try_from(now.duration_since(received_at).as_millis())
-                    .unwrap_or(254)
-                    .min(254),
-            ),
+            send_ack_time_gap_ms: received_at
+                .map(|at| u8::try_from(Self::ack_time_gap_ms(at, now)).unwrap_or(254).min(254)),
             entries,
         }
     }
@@ -2761,7 +2780,6 @@ impl RdpeudpConnection {
             } else if let Some(until) = self.v1_gap_until {
                 if now < until && !self.ack_pending {
                     self.timers.set(Timer::AckDelay, until);
-                    self.ack_delay_started_at.get_or_insert(now);
                     self.v1_ack_delayed = true;
                     return;
                 }
@@ -3167,7 +3185,7 @@ mod tests {
     #[test]
     fn ack_builders_report_the_real_delay_gap_and_timestamp() {
         let mut conn = RdpeudpConnection::new(Side::Client, test_config());
-        conn.ack_delay_started_at = Some(MonotonicInstant::from_millis(100));
+        conn.arrivals.record(1, MonotonicInstant::from_millis(100));
         let now = MonotonicInstant::from_millis(140);
 
         let mut recv_window = RecvWindow::new(1, 1, 6);
@@ -3185,8 +3203,62 @@ mod tests {
         assert_eq!(vector.timestamp, Some(expected_ts));
     }
 
-    /// With nothing outstanding, `ack_delay_started_at` is `None` and the
-    /// gap must read as zero rather than panicking or reporting stale state.
+    /// The timestamps keep the microseconds: the peer measures queueing delay
+    /// from them, on paths where it is a fraction of a millisecond.
+    #[test]
+    fn ack_timestamps_keep_the_microseconds() {
+        let mut conn = RdpeudpConnection::new(Side::Client, test_config());
+        conn.arrivals.record(1, MonotonicInstant::from_micros(100_004));
+
+        let mut recv_window = RecvWindow::new(1, 1, 6);
+        recv_window.receive_without_payload(1);
+
+        let ack = conn.build_ack_payload(&recv_window, MonotonicInstant::from_micros(101_600));
+        assert_eq!(ack.received_ts, 25_001);
+        assert_eq!(ack.send_ack_time_gap, 2, "1.596 ms rounds to 2");
+    }
+
+    /// A cumulative ACK names the highest packet and carries its own receive
+    /// time, not the time of a retransmission that filled a hole below it
+    /// later; the packets between are listed as delayed ACKs.
+    #[test]
+    fn a_cumulative_ack_carries_the_receive_time_of_the_packet_it_names() {
+        let mut conn = RdpeudpConnection::new(Side::Client, test_config());
+        let mut recv_window = RecvWindow::new(1, 1, 6);
+        for (seq, micros) in [(1, 1_000), (3, 2_000), (4, 2_100), (2, 300_000)] {
+            recv_window.receive_without_payload(seq);
+            conn.arrivals.record(seq, MonotonicInstant::from_micros(micros));
+        }
+
+        let ack = conn.build_ack_payload(&recv_window, MonotonicInstant::from_micros(310_000));
+
+        assert_eq!(ack.seq_num, 4);
+        assert_eq!(ack.received_ts, 2_100 / 4);
+        assert_eq!(ack.send_ack_time_gap, 255, "307.9 ms saturates");
+        assert_eq!(ack.delay_ack_time_scale, 0);
+        assert_eq!(ack.delay_ack_time_additions, [100], "packet 2 arrived after 3");
+    }
+
+    /// An acknowledgment vector carries the receive time of the highest packet
+    /// it reports as received.
+    #[test]
+    fn an_ack_vector_carries_the_receive_time_of_its_highest_packet() {
+        let mut conn = RdpeudpConnection::new(Side::Client, test_config());
+        let mut recv_window = RecvWindow::new(1, 1, 6);
+        for (seq, millis) in [(1, 10), (3, 20), (4, 30)] {
+            recv_window.receive_without_payload(seq);
+            conn.arrivals.record(seq, MonotonicInstant::from_millis(millis));
+        }
+
+        let vector = conn.build_ack_vector_payload(&recv_window, MonotonicInstant::from_millis(45));
+
+        assert_eq!(vector.base_seq_num, 2);
+        assert_eq!(vector.timestamp, Some(30_000 / 4));
+        assert_eq!(vector.send_ack_time_gap_ms, Some(15));
+    }
+
+    /// With nothing received, the cumulative ACK is stamped with the current
+    /// time and a zero gap, and the vector carries no timestamp.
     #[test]
     fn ack_builders_report_a_zero_gap_with_nothing_pending() {
         let conn = RdpeudpConnection::new(Side::Client, test_config());
@@ -3199,7 +3271,8 @@ mod tests {
         assert_eq!(ack.send_ack_time_gap, 0);
 
         let vector = conn.build_ack_vector_payload(&recv_window, now);
-        assert_eq!(vector.send_ack_time_gap_ms, Some(0));
+        assert_eq!(vector.timestamp, None);
+        assert_eq!(vector.send_ack_time_gap_ms, None);
     }
 
     fn test_config() -> ConnectionConfig {

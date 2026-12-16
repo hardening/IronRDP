@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use ironrdp_rdpeudp::MonotonicInstant;
 
-/// Translates between the driver's [`Instant`] readings and the millisecond
-/// instants the state machine understands.
+/// Translates between the driver's [`Instant`] readings and the microsecond
+/// instants the state machine understands: the receive timestamps it reports to
+/// the peer are in 4 µs units, and the peer measures queueing delay from them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     epoch: Instant,
@@ -32,15 +33,15 @@ impl Clock {
     /// The reading for an instant the driver already observed, such as the
     /// moment a datagram came off the socket.
     pub(crate) fn reading(&self, instant: Instant) -> MonotonicInstant {
-        let elapsed = instant.saturating_duration_since(self.epoch).as_millis();
-        MonotonicInstant::from_millis(u64::try_from(elapsed).unwrap_or(u64::MAX))
+        let elapsed = instant.saturating_duration_since(self.epoch).as_micros();
+        MonotonicInstant::from_micros(u64::try_from(elapsed).unwrap_or(u64::MAX))
     }
 
     /// The [`Instant`] a state-machine deadline corresponds to, for handing to
     /// `tokio::time::sleep_until`.
     pub(crate) fn deadline(&self, instant: MonotonicInstant) -> Instant {
         self.epoch
-            .checked_add(Duration::from_millis(instant.as_millis()))
+            .checked_add(Duration::from_micros(instant.as_micros()))
             .unwrap_or(self.epoch)
     }
 }
@@ -58,6 +59,17 @@ mod tests {
         assert_eq!(
             clock.reading(epoch + Duration::from_millis(250)),
             MonotonicInstant::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn readings_keep_microseconds() {
+        let clock = Clock::new();
+        let epoch = clock.epoch;
+
+        assert_eq!(
+            clock.reading(epoch + Duration::from_micros(1_234)),
+            MonotonicInstant::from_micros(1_234)
         );
     }
 

@@ -10,6 +10,7 @@ pub mod pdu;
 pub mod seq;
 pub mod time;
 
+pub(crate) mod arrivals;
 pub(crate) mod congestion;
 pub(crate) mod loss;
 pub(crate) mod recv_window;

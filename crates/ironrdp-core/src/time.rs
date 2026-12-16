@@ -15,11 +15,12 @@
 use core::ops::Add;
 use core::time::Duration;
 
-/// A monotonic instant, in milliseconds, from an epoch chosen by the caller.
+/// A monotonic instant, in microseconds, from an epoch chosen by the caller.
 ///
 /// The epoch is arbitrary and carries no meaning; only differences between two
-/// instants do. Millisecond resolution is well below the shortest interval any
-/// current caller needs to measure.
+/// instants do. Most callers only need milliseconds and build and read instants
+/// that way; a transport timing packets on a short path needs the finer
+/// resolution, which [`from_micros`](Self::from_micros) keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonotonicInstant(u64);
 
@@ -27,12 +28,24 @@ impl MonotonicInstant {
     /// Builds an instant from a monotonic millisecond reading.
     #[must_use]
     pub fn from_millis(milliseconds: u64) -> Self {
-        Self(milliseconds)
+        Self(milliseconds.saturating_mul(1_000))
     }
 
-    /// The reading this instant was built from.
+    /// Builds an instant from a monotonic microsecond reading.
+    #[must_use]
+    pub fn from_micros(microseconds: u64) -> Self {
+        Self(microseconds)
+    }
+
+    /// The instant in milliseconds, rounded down.
     #[must_use]
     pub fn as_millis(self) -> u64 {
+        self.0 / 1_000
+    }
+
+    /// The instant in microseconds.
+    #[must_use]
+    pub fn as_micros(self) -> u64 {
         self.0
     }
 
@@ -40,7 +53,7 @@ impl MonotonicInstant {
     /// backwards or the arguments were transposed.
     #[must_use]
     pub fn duration_since(self, earlier: Self) -> Duration {
-        Duration::from_millis(self.0.saturating_sub(earlier.0))
+        Duration::from_micros(self.0.saturating_sub(earlier.0))
     }
 
     /// This instant advanced by `duration`, saturating at the end of the
@@ -51,8 +64,8 @@ impl MonotonicInstant {
     /// beyond the end of time should do.
     #[must_use]
     pub fn saturating_add(self, duration: Duration) -> Self {
-        let milliseconds = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        Self(self.0.saturating_add(milliseconds))
+        let microseconds = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_add(microseconds))
     }
 }
 
