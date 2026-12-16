@@ -1,6 +1,7 @@
 mod autodetect;
 mod client_auto_reconnect;
 mod dynamic_time_zone;
+mod conctrl;
 mod gcc;
 mod gfx;
 mod input;

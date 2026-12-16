@@ -8,7 +8,9 @@ use num_traits::FromPrimitive;
 pub mod conference_create;
 
 mod cluster_data;
+mod conctrl_data;
 mod core_data;
+mod licensing_data;
 mod message_channel_data;
 mod monitor_data;
 mod monitor_extended_data;
@@ -17,6 +19,7 @@ mod network_data;
 mod security_data;
 
 pub use self::cluster_data::{ClientClusterData, RedirectionFlags, RedirectionVersion};
+pub use self::conctrl_data::{ClientConctrlData, ServerConctrlData};
 pub use self::conference_create::{ConferenceCreateRequest, ConferenceCreateResponse};
 pub use self::core_data::RdpVersion;
 pub use self::core_data::client::{
@@ -24,6 +27,7 @@ pub use self::core_data::client::{
     HighColorDepth, IME_FILE_NAME_SIZE, KeyboardType, SecureAccessSequence, SupportedColorDepths,
 };
 pub use self::core_data::server::{ServerCoreData, ServerCoreOptionalData, ServerEarlyCapabilityFlags};
+pub use self::licensing_data::{ClientLicensingData, LicensingMode, ServerLicensingData};
 pub use self::message_channel_data::{ClientMessageChannelData, ServerMessageChannelData};
 pub use self::monitor_data::{
     ClientMonitorData, MONITOR_COUNT_MAX, MONITOR_COUNT_SIZE, MONITOR_FLAGS_SIZE, MONITOR_SIZE, Monitor, MonitorFlags,
@@ -54,6 +58,10 @@ pub struct ClientGccBlocks {
     pub message_channel: Option<ClientMessageChannelData>,
     pub multi_transport_channel: Option<MultiTransportChannelData>,
     pub monitor_extended: Option<ClientMonitorExtendedData>,
+    /// `CS_CONCTRL`, not in [MS-RDPBCGR]
+    pub conctrl: Option<ClientConctrlData>,
+    /// `CS_LICENSING`, not in [MS-RDPBCGR]
+    pub licensing: Option<ClientLicensingData>,
 }
 
 impl ClientGccBlocks {
@@ -93,6 +101,12 @@ impl Encode for ClientGccBlocks {
         if let Some(ref monitor_extended) = self.monitor_extended {
             UserDataHeader::encode(dst, ClientGccType::MonitorExtendedData.as_u16(), monitor_extended)?;
         }
+        if let Some(ref conctrl) = self.conctrl {
+            UserDataHeader::encode(dst, ClientGccType::ConctrlData.as_u16(), conctrl)?;
+        }
+        if let Some(ref licensing) = self.licensing {
+            UserDataHeader::encode(dst, ClientGccType::LicensingData.as_u16(), licensing)?;
+        }
 
         Ok(())
     }
@@ -122,6 +136,12 @@ impl Encode for ClientGccBlocks {
         if let Some(ref monitor_extended) = self.monitor_extended {
             size += monitor_extended.size() + USER_DATA_HEADER_SIZE;
         }
+        if let Some(ref conctrl) = self.conctrl {
+            size += conctrl.size() + USER_DATA_HEADER_SIZE;
+        }
+        if let Some(ref licensing) = self.licensing {
+            size += licensing.size() + USER_DATA_HEADER_SIZE;
+        }
 
         size
     }
@@ -137,6 +157,8 @@ impl<'de> Decode<'de> for ClientGccBlocks {
         let mut message_channel = None;
         let mut multi_transport_channel = None;
         let mut monitor_extended = None;
+        let mut conctrl = None;
+        let mut licensing = None;
 
         while !src.is_empty() {
             let (raw_ty, cur) = UserDataHeader::decode_raw(src)?;
@@ -144,9 +166,8 @@ impl<'de> Decode<'de> for ClientGccBlocks {
                 // Forward-compat: a user-data block with a type IronRDP does not
                 // model is skipped rather than rejected. The block table in
                 // MS-RDPBCGR 2.2.1.3.1 is not closed: current Microsoft clients
-                // emit blocks absent from the public spec (e.g. 0xC00D from
-                // recent mstsc/Windows App, mirroring the historical 0xC009 sent
-                // by the Lync client), and rejecting them would break the
+                // emit blocks absent from the public spec (e.g. the historical
+                // 0xC009 sent by the Lync client), and rejecting them would break the
                 // connection. The block length lets us advance past the body.
                 continue;
             };
@@ -160,6 +181,9 @@ impl<'de> Decode<'de> for ClientGccBlocks {
                 ClientGccType::MessageChannelData => message_channel = Some(decode(cur)?),
                 ClientGccType::MonitorExtendedData => monitor_extended = Some(decode(cur)?),
                 ClientGccType::MultiTransportChannelData => multi_transport_channel = Some(decode(cur)?),
+                // undocumented: one that does not decode is skipped like an unknown block
+                ClientGccType::ConctrlData => conctrl = decode(cur).ok(),
+                ClientGccType::LicensingData => licensing = decode(cur).ok(),
             };
         }
 
@@ -173,6 +197,8 @@ impl<'de> Decode<'de> for ClientGccBlocks {
             message_channel,
             multi_transport_channel,
             monitor_extended,
+            conctrl,
+            licensing,
         })
     }
 }
@@ -185,6 +211,10 @@ pub struct ServerGccBlocks {
     pub security: ServerSecurityData,
     pub message_channel: Option<ServerMessageChannelData>,
     pub multi_transport_channel: Option<MultiTransportChannelData>,
+    /// `SC_CONCTRL`, not in [MS-RDPBCGR]
+    pub conctrl: Option<ServerConctrlData>,
+    /// `SC_LICENSING`, not in [MS-RDPBCGR]
+    pub licensing: Option<ServerLicensingData>,
 }
 
 impl ServerGccBlocks {
@@ -214,6 +244,12 @@ impl Encode for ServerGccBlocks {
                 multi_transport_channel,
             )?;
         }
+        if let Some(ref conctrl) = self.conctrl {
+            UserDataHeader::encode(dst, ServerGccType::ConctrlData.as_u16(), conctrl)?;
+        }
+        if let Some(ref licensing) = self.licensing {
+            UserDataHeader::encode(dst, ServerGccType::LicensingData.as_u16(), licensing)?;
+        }
 
         Ok(())
     }
@@ -231,6 +267,12 @@ impl Encode for ServerGccBlocks {
         if let Some(ref multi_transport_channel) = self.multi_transport_channel {
             size += multi_transport_channel.size() + USER_DATA_HEADER_SIZE;
         }
+        if let Some(ref conctrl) = self.conctrl {
+            size += conctrl.size() + USER_DATA_HEADER_SIZE;
+        }
+        if let Some(ref licensing) = self.licensing {
+            size += licensing.size() + USER_DATA_HEADER_SIZE;
+        }
 
         size
     }
@@ -243,6 +285,8 @@ impl<'de> Decode<'de> for ServerGccBlocks {
         let mut security = None;
         let mut message_channel = None;
         let mut multi_transport_channel = None;
+        let mut conctrl = None;
+        let mut licensing = None;
 
         while !src.is_empty() {
             let (raw_ty, cur) = UserDataHeader::decode_raw(src)?;
@@ -259,6 +303,9 @@ impl<'de> Decode<'de> for ServerGccBlocks {
                 ServerGccType::SecurityData => security = Some(decode(cur)?),
                 ServerGccType::MessageChannelData => message_channel = Some(decode(cur)?),
                 ServerGccType::MultiTransportChannelData => multi_transport_channel = Some(decode(cur)?),
+                // undocumented: one that does not decode is skipped like an unknown block
+                ServerGccType::ConctrlData => conctrl = decode(cur).ok(),
+                ServerGccType::LicensingData => licensing = decode(cur).ok(),
             };
         }
 
@@ -269,6 +316,8 @@ impl<'de> Decode<'de> for ServerGccBlocks {
                 .ok_or_else(|| invalid_field_err!("security", "required GCC security is absent", in: src))?,
             message_channel,
             multi_transport_channel,
+            conctrl,
+            licensing,
         })
     }
 }
@@ -285,6 +334,10 @@ pub enum ClientGccType {
     MessageChannelData = 0xC006,
     MonitorExtendedData = 0xC008,
     MultiTransportChannelData = 0xC00A,
+    /// `CS_CONCTRL`, not in [MS-RDPBCGR] (which lists the value as `CS_UNUSED1`)
+    ConctrlData = 0xC00C,
+    /// `CS_LICENSING`, not in [MS-RDPBCGR]
+    LicensingData = 0xC00D,
 }
 
 impl ClientGccType {
@@ -306,6 +359,10 @@ pub enum ServerGccType {
     NetworkData = 0x0C03,
     MessageChannelData = 0x0C04,
     MultiTransportChannelData = 0x0C08,
+    /// `SC_CONCTRL`, not in [MS-RDPBCGR]
+    ConctrlData = 0x0C09,
+    /// `SC_LICENSING`, not in [MS-RDPBCGR]
+    LicensingData = 0x0C0A,
 }
 
 impl ServerGccType {

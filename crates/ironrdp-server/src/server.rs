@@ -1729,6 +1729,8 @@ pub struct RdpServer {
     connection_peer_addr: Option<SocketAddr>,
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
+    /// Whether the Connection Control channel is started; see [`Self::enable_conctrl`].
+    conctrl_enabled: bool,
     /// The dynamic channels moved onto the UDP transport; see [`Self::set_udp_channel_filter`].
     udp_channel_filter: Option<UdpChannelFilter>,
     heartbeat: Option<HeartbeatConfig>,
@@ -3163,6 +3165,8 @@ struct NegotiationContext {
     /// Whether a graphics pipeline factory is configured, so the RDP Negotiation Response advertises the pipeline.
     #[cfg(feature = "egfx")]
     offers_graphics_pipeline: bool,
+    /// Whether the Connection Control channel is started, see [`RdpServer::enable_conctrl`].
+    offers_conctrl: bool,
     auto_reconnect_external: bool,
 }
 
@@ -3214,6 +3218,7 @@ where
     pending
         .acceptor
         .set_graphics_pipeline_offer(ctx.offers_graphics_pipeline);
+    pending.acceptor.set_conctrl_offer(ctx.offers_conctrl);
     pending.credssp_relay = ctx.opts.credssp_relay.clone();
     pending
         .acceptor
@@ -3382,6 +3387,7 @@ impl RdpServer {
             close_timeout: CLOSE_TIMEOUT,
             connection_peer_addr: None,
             autodetect_enabled: false,
+            conctrl_enabled: false,
             udp_channel_filter: None,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
@@ -3922,6 +3928,14 @@ impl RdpServer {
         self.autodetect_enabled = true;
     }
 
+    /// Starts the Connection Control (`conctrl`) channel of the Windows clients, not in
+    /// [MS-RDPBCGR], during the connection sequence: only its capability exchange. With it, the
+    /// licensing of a client that can do without is skipped, as Azure Virtual Desktop hosts do.
+    /// See [`ironrdp_acceptor::Acceptor::set_conctrl_offer`].
+    pub fn enable_conctrl(&mut self) {
+        self.conctrl_enabled = true;
+    }
+
     /// Chooses the dynamic channels moved onto the UDP transport, by name.
     ///
     /// Once the client confirmed a multitransport tunnel, the server moves the dynamic channels open
@@ -4169,6 +4183,7 @@ impl RdpServer {
             connection_handler: self.connection_handler.clone(),
             #[cfg(feature = "egfx")]
             offers_graphics_pipeline: self.gfx_factory.is_some(),
+            offers_conctrl: self.conctrl_enabled,
             auto_reconnect_external: self.auto_reconnect_external,
         }
     }
@@ -4412,6 +4427,7 @@ impl RdpServer {
         // factory configured here can be known at that point, not a pipeline a `DynamicChannelFactory` adds.
         #[cfg(feature = "egfx")]
         pending.acceptor.set_graphics_pipeline_offer(self.gfx_factory.is_some());
+        pending.acceptor.set_conctrl_offer(self.conctrl_enabled);
         pending.credssp_relay = self.opts.credssp_relay.clone();
         pending
             .acceptor
@@ -8093,6 +8109,7 @@ mod preempt_tests {
             connection_handler: None,
             #[cfg(feature = "egfx")]
             offers_graphics_pipeline: false,
+            offers_conctrl: false,
             auto_reconnect_external: false,
         }
     }

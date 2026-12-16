@@ -134,6 +134,8 @@ pub static CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS: LazyLock<ClientGccBlocks> = LazyL
     message_channel: None,
     multi_transport_channel: None,
     monitor_extended: None,
+    conctrl: None,
+    licensing: None,
 });
 pub static CLIENT_GCC_WITH_CLUSTER_OPTIONAL_FIELD: LazyLock<ClientGccBlocks> = LazyLock::new(|| {
     let mut data = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
@@ -152,6 +154,8 @@ pub static SERVER_GCC_WITHOUT_OPTIONAL_FIELDS: LazyLock<ServerGccBlocks> = LazyL
     security: SERVER_SECURITY_DATA_WITH_OPTIONAL_FIELDS.clone(),
     message_channel: None,
     multi_transport_channel: None,
+    conctrl: None,
+    licensing: None,
 });
 pub static SERVER_GCC_WITH_OPTIONAL_FIELDS: LazyLock<ServerGccBlocks> = LazyLock::new(|| {
     let mut data = SERVER_GCC_WITHOUT_OPTIONAL_FIELDS.clone();

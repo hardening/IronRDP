@@ -41,6 +41,7 @@ use ironrdp_pdu::rdp::client_info::{
     ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials, DynamicTimeZone,
     ExtendedClientOptionalInfo, PerformanceFlags,
 };
+use ironrdp_pdu::rdp::conctrl::{ConctrlCapabilities, ConctrlPdu};
 use ironrdp_pdu::rdp::finalization_messages::{ControlAction, ControlPdu, SynchronizePdu};
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ShareControlHeader, ShareControlPdu,
@@ -49,6 +50,7 @@ use ironrdp_pdu::rdp::headers::{
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
+use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor as _, client_encode_svc_messages};
 use ironrdp_testsuite_core::client_info::CLIENT_INFO_UNICODE;
@@ -3801,4 +3803,220 @@ async fn native_credssp_rejects_a_different_tls_public_key() {
     let (result, handler) = native_test_exchange(username, password, vec![0x24; 32]).await;
     assert!(result.is_err());
     assert!(handler.received.is_empty());
+}
+
+/// Client GCC blocks with `CS_LICENSING` (not in MS-RDPBCGR) in the given mode.
+fn client_blocks_with_licensing(version: u16, mode: u16) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.network = None;
+    blocks.licensing = Some(ironrdp_pdu::gcc::ClientLicensingData {
+        version,
+        mode: ironrdp_pdu::gcc::LicensingMode::from_bits_retain(mode),
+    });
+    blocks
+}
+
+/// The GCC blocks of a Windows client: `CS_CONCTRL`, the `conctrl` static channel first, and
+/// `CS_LICENSING` in the given mode.
+fn windows_client_blocks(licensing_mode: u16) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let mut blocks = client_blocks_with_licensing(1, licensing_mode);
+    blocks.conctrl = Some(ironrdp_pdu::gcc::ClientConctrlData { support: 1 });
+    blocks.network = Some(ironrdp_pdu::gcc::ClientNetworkData {
+        channels: vec![ironrdp_pdu::gcc::ChannelDef {
+            name: ironrdp_pdu::gcc::ChannelName::from_utf8("conctrl").unwrap(),
+            options: ironrdp_pdu::gcc::ChannelOptions::INITIALIZED
+                | ironrdp_pdu::gcc::ChannelOptions::ENCRYPT_RDP
+                | ironrdp_pdu::gcc::ChannelOptions::COMPRESS_RDP,
+        }],
+    });
+    blocks
+}
+
+fn conctrl_acceptor(offered: bool) -> Acceptor {
+    let mut acceptor = multitransport_acceptor(None);
+    acceptor.set_conctrl_offer(offered);
+    acceptor
+}
+
+/// The server's GCC blocks, answering `client_blocks`.
+fn server_blocks(
+    mut acceptor: Acceptor,
+    client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
+) -> ironrdp_pdu::gcc::ServerGccBlocks {
+    acceptor
+        .step(
+            &encode_connection_request(SecurityProtocol::SSL),
+            None,
+            &mut WriteBuf::new(),
+        )
+        .unwrap();
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+    acceptor.mark_security_upgrade_as_done();
+
+    let mut initial = WriteBuf::new();
+    encode_x224_packet(&ConnectInitial::with_gcc_blocks(client_blocks).unwrap(), &mut initial).unwrap();
+    acceptor.step(initial.filled(), None, &mut WriteBuf::new()).unwrap();
+
+    let mut output = WriteBuf::new();
+    acceptor.step(&[], None, &mut output).unwrap();
+    let payload = decode::<X224<X224Data<'_>>>(output.filled()).unwrap().0;
+    decode::<mcs::ConnectResponse>(payload.data.as_ref())
+        .unwrap()
+        .conference_create_response
+        .into_gcc_blocks()
+}
+
+/// What the acceptor writes in its licensing step, right after the Client Info PDU.
+fn licensing_step(
+    mut acceptor: Acceptor,
+    client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
+) -> (Acceptor, Written, Vec<u8>) {
+    drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+    assert_eq!(acceptor.state().name(), "LicensingExchange");
+    let mut output = WriteBuf::new();
+    let written = acceptor.step(&[], None, &mut output).unwrap();
+    assert_eq!(acceptor.state().name(), "MultitransportBootstrapping");
+    (acceptor, written, output.filled().to_vec())
+}
+
+/// A chunk of a `conctrl` PDU of the client, `flags` of its channel PDU header.
+fn conctrl_chunk(total: usize, flags: ChannelControlFlags, bytes: &[u8]) -> Vec<u8> {
+    let mut data = encode_vec(&ChannelPduHeader {
+        length: u32::try_from(total).unwrap(),
+        flags,
+    })
+    .unwrap();
+    data.extend_from_slice(bytes);
+    data
+}
+
+// oracle: spec MS-RDPBCGR 1.3.1.1 (the server sends a licensing PDU after the Client Info PDU);
+// rdclientax 1.2.7547 (Windows App 2.0.1750) under a debugger: the client skips the licensing only
+// with SC_CONCTRL, so without the conctrl offer every client is answered alike
+#[test]
+fn every_client_gets_the_licensing_pdu_without_conctrl() {
+    let without = || {
+        let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+        blocks.network = None;
+        blocks
+    };
+    for blocks in [
+        without(),
+        client_blocks_with_licensing(1, 0x0001),
+        windows_client_blocks(0x0001),
+    ] {
+        let server = server_blocks(conctrl_acceptor(false), blocks.clone());
+        assert_eq!(server.conctrl, None);
+        assert_eq!(server.licensing, None);
+
+        let (acceptor, written, output) = licensing_step(conctrl_acceptor(false), blocks);
+        assert!(!acceptor.licensing_skipped());
+        assert_eq!(acceptor.conctrl_channel_id(), None);
+        assert_eq!(written.size(), Some(output.len()));
+        assert!(!output.is_empty());
+    }
+}
+
+// oracle: FreeRDP's conctrl client (SC_CONCTRL: u16 version 1, u16 id of the client's "conctrl"
+// channel); rdclientax 1.2.7547: with SC_CONCTRL and SC_LICENSING skipped, no licensing PDU, as
+// Azure Virtual Desktop hosts answer the Windows clients
+#[test]
+fn a_windows_client_gets_conctrl_and_no_licensing() {
+    let server = server_blocks(conctrl_acceptor(true), windows_client_blocks(0x0001));
+    let conctrl = server.conctrl.unwrap();
+    assert_eq!(conctrl.version, 1);
+    assert_eq!(conctrl.channel_id, server.network.channel_ids[0]);
+    assert!(server.licensing.unwrap().skips_licensing());
+
+    let (acceptor, written, output) = licensing_step(conctrl_acceptor(true), windows_client_blocks(0x0001));
+    assert!(acceptor.licensing_skipped());
+    assert!(written.is_nothing());
+    assert!(output.is_empty());
+}
+
+// oracle: FreeRDP's conctrl client (the server starts the channel only for a client announcing it
+// with CS_CONCTRL and requesting the "conctrl" channel); MS-RDPBCGR 1.3.1.1 for the licensing PDU
+#[test]
+fn conctrl_only_for_a_client_asking_and_the_licensing_kept_otherwise() {
+    // conctrl, but a client that wants its licensing
+    let server = server_blocks(conctrl_acceptor(true), windows_client_blocks(0x0000));
+    assert!(server.conctrl.is_some());
+    assert_eq!(server.licensing, None);
+    let (acceptor, written, output) = licensing_step(conctrl_acceptor(true), windows_client_blocks(0x0000));
+    assert!(!acceptor.licensing_skipped());
+    assert_eq!(written.size(), Some(output.len()));
+
+    // the channel without CS_CONCTRL, and CS_CONCTRL without the channel
+    let mut no_block = windows_client_blocks(0x0001);
+    no_block.conctrl = None;
+    let mut no_channel = windows_client_blocks(0x0001);
+    no_channel.network = None;
+    for blocks in [no_block, no_channel] {
+        let server = server_blocks(conctrl_acceptor(true), blocks);
+        assert_eq!(server.conctrl, None);
+        assert_eq!(server.licensing, None);
+    }
+}
+
+// oracle: FreeRDP's conctrl client (Caps Advertise once the channels are joined, before the Client
+// Info PDU; the CAPS item "CAPS", id 1, length 16, level, flags; the negotiated level the lower
+// one), the Windows client advertising 0x2A in two chunks
+#[test]
+fn the_conctrl_capabilities_are_confirmed_beside_the_connection_sequence() {
+    let mut acceptor = conctrl_acceptor(true);
+    let (user_channel_id, io_channel_id, ..) = drive_to_client_info(&mut acceptor, windows_client_blocks(0x0001));
+    let channel_id = acceptor.conctrl_channel_id().unwrap();
+
+    let advertise = encode_vec(&ConctrlPdu::CapsAdvertise(ConctrlCapabilities {
+        level: 0x2A,
+        flags: 0,
+    }))
+    .unwrap();
+    let (first, last) = advertise.split_at(8);
+    let mut output = WriteBuf::new();
+    let written = acceptor
+        .step(
+            &encode_send_data_request(
+                user_channel_id,
+                channel_id,
+                &conctrl_chunk(advertise.len(), ChannelControlFlags::FLAG_FIRST, first),
+            ),
+            None,
+            &mut output,
+        )
+        .unwrap();
+    assert!(written.is_nothing());
+    let written = acceptor
+        .step(
+            &encode_send_data_request(
+                user_channel_id,
+                channel_id,
+                &conctrl_chunk(advertise.len(), ChannelControlFlags::FLAG_LAST, last),
+            ),
+            None,
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(written.size(), Some(output.filled().len()));
+    assert_eq!(acceptor.state().name(), "SecureSettingsExchange");
+    assert_eq!(acceptor.conctrl_level(), Some(0x02));
+
+    let indication = decode::<X224<mcs::SendDataIndication<'_>>>(output.filled()).unwrap().0;
+    assert_eq!(indication.channel_id, channel_id);
+    let mut cursor = ironrdp_core::ReadCursor::new(indication.user_data.as_ref());
+    let header: ChannelPduHeader = ironrdp_core::decode_cursor(&mut cursor).unwrap();
+    assert_eq!(
+        header.flags,
+        ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST
+    );
+    assert_eq!(usize::try_from(header.length).unwrap(), cursor.len());
+    assert_eq!(
+        decode::<ConctrlPdu<'_>>(cursor.remaining()).unwrap(),
+        ConctrlPdu::CapsConfirm(ConctrlCapabilities { level: 0x02, flags: 0 })
+    );
+
+    // the connection sequence goes on
+    let client_info = encode_send_data_request(user_channel_id, io_channel_id, &CLIENT_INFO_PDU_BUFFER);
+    acceptor.step(&client_info, None, &mut WriteBuf::new()).unwrap();
+    assert_eq!(acceptor.state().name(), "LicensingExchange");
 }

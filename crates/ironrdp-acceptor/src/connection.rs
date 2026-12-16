@@ -25,6 +25,7 @@ use tracing::{debug, warn};
 use super::channel_connection::ChannelConnectionSequence;
 use super::finalization::{FinalizationSequence, InputEventBuffer};
 use crate::NStatusCode;
+use crate::conctrl::ConctrlChannel;
 use crate::util::{self, wrap_share_data};
 
 const IO_CHANNEL_ID: u16 = 1003;
@@ -210,6 +211,14 @@ pub struct Acceptor {
     /// call cannot send a request, or report a Soft-Sync result, that the
     /// client was never told about.
     advertised_multitransport: Option<gcc::MultiTransportFlags>,
+    /// Whether the server starts the Connection Control (`conctrl`) channel of a client that asks
+    /// for it. See `set_conctrl_offer()`.
+    offer_conctrl: bool,
+    /// The `conctrl` channel, once started (`SC_CONCTRL`).
+    conctrl: Option<ConctrlChannel>,
+    /// The client can do without licensing (`CS_LICENSING`, not in [MS-RDPBCGR]) and the server
+    /// started `conctrl`: the server says it skips it (`SC_LICENSING`) and sends no licensing PDU.
+    licensing_skipped: bool,
     /// The Initiate Multitransport Request sent to the client, once
     /// `MultitransportBootstrapping` has run. See `multitransport_request()`.
     sent_multitransport_request: Option<rdp::multitransport::MultitransportRequestPdu>,
@@ -662,6 +671,9 @@ impl Acceptor {
             offer_graphics_pipeline: false,
             offer_multitransport: None,
             advertised_multitransport: None,
+            offer_conctrl: false,
+            conctrl: None,
+            licensing_skipped: false,
             sent_multitransport_request: None,
             multitransport_security_rng: Box::new(OsMultitransportSecurityRng),
             received_multitransport_response: None,
@@ -839,6 +851,34 @@ impl Acceptor {
     /// promises. Enabling this without a caller that drives that
     /// establishment (over `multitransport_request()`) makes every
     /// reciprocating client attempt a UDP connection that cannot succeed.
+    /// Starts the Connection Control (`conctrl`) static channel, not in [MS-RDPBCGR], for a client
+    /// that announces it (`CS_CONCTRL`) and requests it: the server answers with its id
+    /// (`SC_CONCTRL`) and confirms the capabilities the client advertises on it. Its other PDUs
+    /// are ignored.
+    ///
+    /// With it, the server also skips the licensing of a client that can do without
+    /// (`CS_LICENSING`): the Windows clients honour that only when `conctrl` was started.
+    pub fn set_conctrl_offer(&mut self, offered: bool) {
+        self.offer_conctrl = offered;
+    }
+
+    /// The id of the `conctrl` channel, once the server started it.
+    pub fn conctrl_channel_id(&self) -> Option<u16> {
+        self.conctrl.as_ref().map(ConctrlChannel::channel_id)
+    }
+
+    /// The `conctrl` level negotiated, once the client advertised its capabilities.
+    pub fn conctrl_level(&self) -> Option<u16> {
+        self.conctrl.as_ref().and_then(ConctrlChannel::level)
+    }
+
+    /// Whether the licensing was skipped: the client's `CS_LICENSING` block (not in
+    /// [MS-RDPBCGR]) said it can do without, the server started `conctrl` and sent no licensing
+    /// PDU.
+    pub fn licensing_skipped(&self) -> bool {
+        self.licensing_skipped
+    }
+
     pub fn set_multitransport_offer(&mut self, flags: Option<gcc::MultiTransportFlags>) {
         self.offer_multitransport = flags;
     }
@@ -1020,6 +1060,9 @@ impl Acceptor {
             offer_graphics_pipeline: consumed.offer_graphics_pipeline,
             offer_multitransport: consumed.offer_multitransport,
             advertised_multitransport: consumed.advertised_multitransport,
+            offer_conctrl: consumed.offer_conctrl,
+            conctrl: consumed.conctrl,
+            licensing_skipped: consumed.licensing_skipped,
             sent_multitransport_request: consumed.sent_multitransport_request,
             multitransport_security_rng: consumed.multitransport_security_rng,
             received_multitransport_response: consumed.received_multitransport_response,
@@ -1549,6 +1592,14 @@ impl Sequence for Acceptor {
         received_at: Option<MonotonicInstant>,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
+        // The `conctrl` channel runs beside the connection sequence, in whatever state it is.
+        if let Some(conctrl) = self.conctrl.as_mut()
+            && let Ok(X224(mcs::McsMessage::SendDataRequest(data))) = decode::<X224<mcs::McsMessage<'_>>>(input)
+            && data.channel_id == conctrl.channel_id()
+        {
+            return conctrl.receive(&data, self.user_channel_id, output);
+        }
+
         let prev_state = mem::take(&mut self.state);
 
         let (written, next_state) = match prev_state {
@@ -1735,6 +1786,31 @@ impl Sequence for Acceptor {
                     }
                 }
 
+                // The channel ids follow the order of the client's channels, see below.
+                #[expect(clippy::arithmetic_side_effects)] // IO channel ID is not big enough for overflowing.
+                let conctrl_channel_id = gcc_blocks
+                    .network
+                    .as_ref()
+                    .and_then(|network| {
+                        network
+                            .channels
+                            .iter()
+                            .position(|c| c.name.as_str() == Some(rdp::conctrl::CHANNEL_NAME))
+                    })
+                    .filter(|_| self.offer_conctrl && gcc_blocks.conctrl.as_ref().is_some_and(|c| c.support == 1))
+                    .map(|i| u16::try_from(i).expect("always in the range") + self.io_channel_id + 1);
+                self.conctrl = conctrl_channel_id.map(ConctrlChannel::new);
+                self.licensing_skipped = self.conctrl.is_some()
+                    && gcc_blocks
+                        .licensing
+                        .as_ref()
+                        .is_some_and(gcc::ClientLicensingData::skips_licensing);
+                debug!(
+                    conctrl_channel_id,
+                    licensing_skipped = self.licensing_skipped,
+                    "Connection Control"
+                );
+
                 let joined: Vec<_> = gcc_blocks
                     .network
                     .map(|network| {
@@ -1815,7 +1891,7 @@ impl Sequence for Acceptor {
                     .and(self.offer_multitransport)
                     .filter(|_| self.multitransport_flags.is_some());
 
-                let server_blocks = create_gcc_blocks(
+                let mut server_blocks = create_gcc_blocks(
                     self.io_channel_id,
                     channel_ids.clone(),
                     requested_protocol,
@@ -1823,6 +1899,14 @@ impl Sequence for Acceptor {
                     self.message_channel_id,
                     self.advertised_multitransport,
                 );
+                server_blocks.conctrl = self
+                    .conctrl_channel_id()
+                    .map(|channel_id| gcc::ServerConctrlData { version: 1, channel_id });
+                // Only with `SC_CONCTRL`: the Windows client marks the licensing done from the
+                // completion of its Client Info send, which only its conctrl path has. Without it,
+                // the client waits for a licensing PDU, and a Demand Active in its place is a fatal
+                // error.
+                server_blocks.licensing = self.licensing_skipped.then(gcc::ServerLicensingData::skipped);
 
                 let settings_response = mcs::ConnectResponse {
                     conference_create_response: gcc::ConferenceCreateResponse::new(self.user_channel_id, server_blocks)
@@ -1965,14 +2049,23 @@ impl Sequence for Acceptor {
                 early_capability,
                 channels,
             } => {
-                let license: LicensePdu = LicensingErrorMessage::new_valid_client()
-                    .map_err(ConnectorError::encode)?
-                    .into();
+                let written = if self.licensing_skipped {
+                    debug!("Licensing skipped");
+                    Written::Nothing
+                } else {
+                    let license: LicensePdu = LicensingErrorMessage::new_valid_client()
+                        .map_err(ConnectorError::encode)?
+                        .into();
 
-                debug!(message = ?license, "Send");
+                    debug!(message = ?license, "Send");
 
-                let written =
-                    util::encode_send_data_indication(self.user_channel_id, self.io_channel_id, &license, output)?;
+                    Written::from_size(util::encode_send_data_indication(
+                        self.user_channel_id,
+                        self.io_channel_id,
+                        &license,
+                        output,
+                    )?)?
+                };
 
                 // Reactivation (Deactivation-Reactivation Sequence, e.g. a
                 // display resize) re-enters capability negotiation directly:
@@ -1984,7 +2077,7 @@ impl Sequence for Acceptor {
                 };
 
                 (
-                    Written::from_size(written)?,
+                    written,
                     AcceptorState::MultitransportBootstrapping {
                         early_capability,
                         channels,
@@ -2371,6 +2464,9 @@ fn create_gcc_blocks(
         multi_transport_channel: message_channel_id
             .and(offer_multitransport)
             .map(|flags| gcc::MultiTransportChannelData { flags }),
+        // set by the caller, see `set_conctrl_offer()`
+        conctrl: None,
+        licensing: None,
     }
 }
 

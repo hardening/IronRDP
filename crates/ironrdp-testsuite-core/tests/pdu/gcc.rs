@@ -216,27 +216,26 @@ fn from_buffer_correctly_handles_invalid_lengths_in_user_data_header() {
 
 #[test]
 fn decode_raw_returns_raw_block_type_for_unknown_type() {
-    // blockType = 0xC00D (an undocumented type not modelled by IronRDP),
+    // blockType = 0xC009 (an undocumented type not modelled by IronRDP),
     // blockLen = 8, then 4 body bytes. decode_raw returns the raw type instead
     // of rejecting it, so block decoders can skip unrecognised blocks
     // (MS-RDPBCGR forward-compat).
-    let buffer: [u8; 8] = [0x0d, 0xc0, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
+    let buffer: [u8; 8] = [0x09, 0xc0, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
     let mut cur = ReadCursor::new(&buffer);
 
     let (block_type, body) = UserDataHeader::decode_raw(&mut cur).unwrap();
 
-    assert_eq!(block_type, 0xc00d);
+    assert_eq!(block_type, 0xc009);
     assert_eq!(body, [0xde, 0xad, 0xbe, 0xef]);
 }
 
 #[test]
 fn from_buffer_skips_unknown_client_gcc_block_and_parses_known_blocks() {
-    // An undocumented block (type 0xC00D, blockLen 8, 4 body bytes) preceding
-    // known blocks must be skipped without affecting the known blocks.
-    // Recent Microsoft clients emit such blocks; rejecting them would break the
-    // connection (see ClientGccBlocks::decode).
+    // An undocumented block (type 0xC009 of the Lync client, blockLen 8, 4 body
+    // bytes) preceding known blocks must be skipped without affecting the known
+    // blocks; rejecting it would break the connection (see ClientGccBlocks::decode).
     let mut buffer = CLIENT_GCC_CORE_BLOCK_BUFFER.to_vec();
-    buffer.extend_from_slice(&[0x0d, 0xc0, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    buffer.extend_from_slice(&[0x09, 0xc0, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
     buffer.extend_from_slice(&CLIENT_GCC_SECURITY_BLOCK_BUFFER);
     buffer.extend_from_slice(&CLIENT_GCC_NETWORK_BLOCK_BUFFER);
 
@@ -1347,4 +1346,81 @@ fn conference_create_request_rejects_gcc_blocks_exceeding_u16_connect_pdu_length
         panic!("expected InvalidField error when connectPDU length exceeds u16::MAX");
     };
     assert!(matches!(err.kind(), DecodeErrorKind::InvalidField { .. }));
+}
+
+// oracle: Wireshark's RDP dissector (packet-rdp.c: CS_CONCTRL, CS_LICENSING) and the blocks the
+// Microsoft clients send, not in MS-RDPBCGR
+#[test]
+fn client_conctrl_and_licensing_blocks_survive_the_wire() {
+    let mut buffer = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER.to_vec();
+    buffer.extend_from_slice(&[0x0c, 0xc0, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    buffer.extend_from_slice(&[0x0d, 0xc0, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00]);
+
+    let blocks = decode::<ClientGccBlocks>(&buffer).unwrap();
+    assert_eq!(blocks.conctrl, Some(ClientConctrlData { support: 1 }));
+    assert_eq!(
+        blocks.licensing,
+        Some(ClientLicensingData {
+            version: 1,
+            mode: LicensingMode::SKIPPED
+        })
+    );
+    assert_eq!(encode_vec(&blocks).unwrap(), buffer);
+}
+
+// oracle: Wireshark's RDP dissector (packet-rdp.c: SC_CONCTRL, SC_LICENSING and its 4 trailing
+// bytes); an Azure Virtual Desktop host sent licensing mode 0x0003
+#[test]
+fn server_conctrl_and_licensing_blocks_survive_the_wire() {
+    let mut buffer = SERVER_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER.to_vec();
+    buffer.extend_from_slice(&[0x09, 0x0c, 0x08, 0x00, 0x01, 0x00, 0xef, 0x03]);
+    buffer.extend_from_slice(&[0x0a, 0x0c, 0x0c, 0x00, 0x01, 0x00, 0x03, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
+
+    let blocks = decode::<ServerGccBlocks>(&buffer).unwrap();
+    assert_eq!(
+        blocks.conctrl,
+        Some(ServerConctrlData {
+            version: 1,
+            channel_id: 0x3ef
+        })
+    );
+    let licensing = blocks.licensing.clone().unwrap();
+    assert_eq!(licensing.version, 1);
+    assert_eq!(licensing.mode.bits(), 0x0003);
+    assert_eq!(licensing.unknown, [0xaa, 0xbb, 0xcc, 0xdd]);
+    assert!(licensing.skips_licensing());
+    assert_eq!(encode_vec(&blocks).unwrap(), buffer);
+}
+
+// oracle: mutant failing the whole GCC exchange on an undocumented block it cannot read, which
+// was skipped like any unknown block before these were known
+#[test]
+fn short_undocumented_blocks_are_skipped() {
+    let mut buffer = SERVER_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER.to_vec();
+    buffer.extend_from_slice(&[0x09, 0x0c, 0x06, 0x00, 0x01, 0x00]);
+    buffer.extend_from_slice(&[0x0a, 0x0c, 0x06, 0x00, 0x01, 0x00]);
+    let blocks = decode::<ServerGccBlocks>(&buffer).unwrap();
+    assert_eq!(blocks.conctrl, None);
+    assert_eq!(blocks.licensing, None);
+
+    let mut buffer = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER.to_vec();
+    buffer.extend_from_slice(&[0x0c, 0xc0, 0x06, 0x00, 0x01, 0x00]);
+    buffer.extend_from_slice(&[0x0d, 0xc0, 0x06, 0x00, 0x01, 0x00]);
+    let blocks = decode::<ClientGccBlocks>(&buffer).unwrap();
+    assert_eq!(blocks.conctrl, None);
+    assert_eq!(blocks.licensing, None);
+}
+
+// oracle: Wireshark's RDP dissector (SERVER_LICENSING_MODE_SKIPPED = 0x0001, version 1); FreeRDP
+// ignores another version
+#[test]
+fn only_version_1_with_the_skipped_bit_skips_the_licensing() {
+    let licensing = |version, mode| ServerLicensingData {
+        version,
+        mode: LicensingMode::from_bits_retain(mode),
+        unknown: Vec::new(),
+    };
+    assert!(licensing(1, 0x0001).skips_licensing());
+    assert!(!licensing(1, 0x0002).skips_licensing());
+    assert!(!licensing(2, 0x0001).skips_licensing());
 }

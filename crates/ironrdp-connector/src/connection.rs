@@ -471,6 +471,9 @@ pub struct ClientConnector {
     pub server_rdp_version: Option<gcc::RdpVersion>,
     /// Whether the server's Server Core Data announced `RNS_UD_SC_DYNAMIC_DST_SUPPORTED`.
     server_supports_dynamic_dst: bool,
+    /// The server said in its `SC_LICENSING` block (not in [MS-RDPBCGR]) that it sends no
+    /// licensing PDU: the Client Info PDU goes straight to multitransport bootstrapping.
+    pub licensing_skipped: bool,
     /// Auto-reconnect cookie from a previous session, when reconnecting.
     ///
     /// Set via [`ClientConnector::with_auto_reconnect_cookie`].
@@ -527,6 +530,7 @@ impl ClientConnector {
             server_multitransport_flags: None,
             server_rdp_version: None,
             server_supports_dynamic_dst: false,
+            licensing_skipped: false,
             auto_reconnect_cookie: None,
             redirection_password_cookie: None,
             rdstls_redirection_guid: None,
@@ -1977,6 +1981,10 @@ impl Sequence for ClientConnector {
                     .optional_data
                     .early_capability_flags
                     .is_some_and(|c| c.contains(gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED));
+                self.licensing_skipped = server_gcc_blocks
+                    .licensing
+                    .as_ref()
+                    .is_some_and(gcc::ServerLicensingData::skips_licensing);
 
                 let static_channel_ids = server_gcc_blocks.network.channel_ids;
                 let io_channel_id = server_gcc_blocks.network.io_channel;
@@ -2083,13 +2091,25 @@ impl Sequence for ClientConnector {
 
                 let written = encode_send_data_request(user_channel_id, io_channel_id, &client_info, output)?;
 
-                (
-                    Written::from_size(written)?,
+                // Without licensing (`SC_LICENSING`), the server goes on with the multitransport
+                // requests, if any, and the Demand Active; an Auto-Detect Request on the message
+                // channel is answered there as well.
+                let next_state = if self.licensing_skipped {
+                    debug!("The server skips the licensing");
+                    ClientConnectorState::MultitransportBootstrapping {
+                        io_channel_id,
+                        user_channel_id,
+                        message_channel_id: self.message_channel_id,
+                        requests_seen: 0,
+                    }
+                } else {
                     ClientConnectorState::ConnectTimeAutoDetection {
                         io_channel_id,
                         user_channel_id,
-                    },
-                )
+                    }
+                };
+
+                (Written::from_size(written)?, next_state)
             }
 
             //== Optional Connect-Time Auto-Detection ==//
@@ -2587,6 +2607,8 @@ fn create_gcc_blocks<'a>(
         monitor_extended: extended_client_data_supported
             .then(|| monitor_extended_layout(config))
             .flatten(),
+        conctrl: None,
+        licensing: None,
     })
 }
 

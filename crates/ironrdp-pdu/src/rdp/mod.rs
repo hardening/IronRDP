@@ -8,6 +8,7 @@ use crate::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 pub mod autodetect;
 pub mod capability_sets;
 pub mod client_info;
+pub mod conctrl;
 pub mod finalization_messages;
 pub mod headers;
 pub mod heartbeat;

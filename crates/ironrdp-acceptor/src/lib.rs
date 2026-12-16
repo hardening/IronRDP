@@ -10,6 +10,7 @@ use secrecy::ExposeSecret as _;
 use tracing::{debug, instrument, trace};
 
 mod channel_connection;
+mod conctrl;
 mod connection;
 pub mod credssp;
 mod finalization;

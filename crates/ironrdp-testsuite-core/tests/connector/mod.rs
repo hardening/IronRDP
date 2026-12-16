@@ -13,6 +13,7 @@ mod early_capabilities;
 mod enhanced_remoteapp;
 mod entra;
 mod license_exchange;
+mod licensing_skipped;
 mod rdstls;
 #[cfg(feature = "remote-guard")]
 mod remote_guard;
